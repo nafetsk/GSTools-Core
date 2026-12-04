@@ -52,7 +52,7 @@
 //! ```text
 //! n = neighbors with data in this field,  p = unbiased + drift terms
 //!
-//! n < min_neighbors  ->  NaN  (n = 0: always NaN, n_used = 0, no error)
+//! n < min_neighbors  ->  NaN  (n = 0: always NaN, no error)
 //! n <= p             ->  ALL DRIFT TERMS DROPPED: ordinary kriging
 //!                        (simple kriging if not unbiased)
 //! otherwise          ->  kriging as requested
@@ -151,13 +151,11 @@ impl LocalKrigeStats {
 pub struct LocalKrigeResult {
     /// Raw kriging estimate, NaN where fewer than `min_neighbors` were
     /// available (always NaN without neighbors). Kriged without drift where
-    /// `n_used <= unbiased + drift terms` (see [`drift_terms_used`]).
+    /// `n <= unbiased + drift terms` neighbors were available (see
+    /// [`drift_terms_used`]).
     pub field: Array2<f64>,
     /// Raw `rhs . weights` (not yet `sill - error`), NaN like `field`.
     pub error: Array2<f64>,
-    /// Number of available neighbors per target and field. Tells which
-    /// rule of the module docs applied (NaN, without drift, as requested).
-    pub n_used: Array2<u32>,
     /// Statistics.
     pub stats: LocalKrigeStats,
 }
@@ -189,8 +187,8 @@ pub struct LocalKrigeResult {
 /// # Small neighborhoods
 /// Per target and field, with `n` neighbors with data and
 /// `p = unbiased + drift terms` constraints:
-/// * `n < min_neighbors`: NaN. A target without any neighbor is NaN with
-///   `n_used = 0`, not an error.
+/// * `n < min_neighbors`: NaN. A target without any neighbor is NaN, not
+///   an error.
 /// * `n <= p`: **all drift terms are dropped**, the value is ordinary
 ///   kriging (simple kriging if `unbiased` is false). Counted in
 ///   [`LocalKrigeStats::n_without_drift`]. See [`drift_terms_used`].
@@ -245,7 +243,6 @@ pub fn calc_field_krige_local(
 
     let mut field = Array2::from_elem((pnt_cnt, field_cnt), f64::NAN);
     let mut error = Array2::from_elem((pnt_cnt, field_cnt), f64::NAN);
-    let mut n_used = Array2::<u32>::zeros((pnt_cnt, field_cnt));
 
     let stats = with_threads(num_threads, || {
         field
@@ -253,16 +250,14 @@ pub fn calc_field_krige_local(
             // row = one target over all fields
             .axis_iter_mut(Axis(0))
             .into_par_iter()
-            // zip the three output arrays so that each task gets one row of each
+            // zip the two output arrays so that each task gets one row of each
             .zip(error.axis_iter_mut(Axis(0)))
-            .zip(n_used.axis_iter_mut(Axis(0)))
-            // -> ((field_row, error_row), n_used_row)
             .enumerate()
             // adds the target index `j` to each task
-            .map(|(j, ((field_row, error_row), n_used_row))| {
+            .map(|(j, (field_row, error_row))| {
                 // process the target point for all fields
                 // returns stats but writes the output rows directly
-                krige_target(&ctx, j, field_row, error_row, n_used_row)
+                krige_target(&ctx, j, field_row, error_row)
             })
             .try_reduce(LocalKrigeStats::default, |a, b| Ok(a.merge(b)))
     })?;
@@ -270,7 +265,6 @@ pub fn calc_field_krige_local(
     Ok(LocalKrigeResult {
         field,
         error,
-        n_used,
         stats,
     })
 }
@@ -318,7 +312,6 @@ fn krige_target(
     j: usize,
     mut field_row: ArrayViewMut1<'_, f64>,
     mut error_row: ArrayViewMut1<'_, f64>,
-    mut n_used_row: ArrayViewMut1<'_, u32>,
 ) -> Result<LocalKrigeStats, KrigeError> {
     let mut stats = LocalKrigeStats::default();
     let field_cnt = field_row.len();
@@ -326,7 +319,7 @@ fn krige_target(
     // --- once per target: neighbors (sorted by distance) -----------------
     let (nbrs, dists) = ctx.neighbors.within(ctx.target_pos.column(j));
     if nbrs.is_empty() {
-        // no neighbors: the whole row stays NaN, n_used stays 0
+        // no neighbors: the whole row stays NaN
         stats.n_skipped = field_cnt;
         return Ok(stats);
     }
@@ -349,7 +342,6 @@ fn krige_target(
     for t in 0..field_cnt {
         let values = ctx.cond_val.column(t);
         let count = availability_key(values, &nbrs, &mut key);
-        n_used_row[t] = count as u32;
         if count < ctx.min_neighbors {
             stats.n_skipped += 1;
             continue;
@@ -759,8 +751,6 @@ mod tests {
             let res = data.run(unbiased, RADIUS, 1, None);
             for t in 0..data.cond_val.ncols() {
                 for j in 0..data.target_pos.ncols() {
-                    let count = data.available(j, t, RADIUS).len() as u32;
-                    assert_eq!(res.n_used[[j, t]], count);
                     match data.reference(j, t, unbiased, RADIUS) {
                         Some((field, error)) => {
                             assert_close(res.field[[j, t]], field);
@@ -797,7 +787,6 @@ mod tests {
             let column = |a: &Array2<f64>| a.slice(s![.., t..t + 1]).to_owned();
             assert!(same(&one.field, &column(&all.field)));
             assert!(same(&one.error, &column(&all.error)));
-            assert_eq!(one.n_used, all.n_used.slice(s![.., t..t + 1]));
         }
     }
 
@@ -809,20 +798,16 @@ mod tests {
         let no_drift = make_data(40, 60, 30, 0.2, 5).without_drift();
         // p = unbiased + 1 drift term
         for unbiased in [true, false] {
-            let p = unbiased as u32 + 1;
+            let p = unbiased as usize + 1;
             let res = data.run(unbiased, SMALL, 1, None);
             let reference = no_drift.run(unbiased, SMALL, 1, None);
             let mut dropped = 0;
-            for ((&n, (&f, &e)), (&f_ref, &e_ref)) in res
-                .n_used
-                .iter()
-                .zip(res.field.iter().zip(&res.error))
-                .zip(reference.field.iter().zip(&reference.error))
-            {
+            for ((j, t), &f) in res.field.indexed_iter() {
+                let n = data.available(j, t, SMALL).len();
                 if n >= 1 && n <= p {
                     // without drift: identical to ordinary / simple kriging
-                    assert_close(f, f_ref);
-                    assert_close(e, e_ref);
+                    assert_close(f, reference.field[[j, t]]);
+                    assert_close(res.error[[j, t]], reference.error[[j, t]]);
                     dropped += 1;
                 }
             }
@@ -899,7 +884,6 @@ mod tests {
         let mut data = make_data(40, 25, 5, 0.0, 6);
         data.cond_val.slice_mut(s![2.., 0]).fill(f64::NAN); // only 2 points with a value in field 0
         let res = data.run(true, FULL_RADIUS, 3, None);
-        assert!(res.n_used.column(0).iter().all(|&c| c == 2));
         assert!(res.field.column(0).iter().all(|v| v.is_nan()));
         assert!(res.error.column(0).iter().all(|v| v.is_nan()));
         assert!(res.field.slice(s![.., 1..]).iter().all(|v| v.is_finite()));
@@ -913,7 +897,6 @@ mod tests {
         let res = data.run(true, 1.0, 1, None);
         assert!(res.field.iter().all(|v| v.is_nan()));
         assert!(res.error.iter().all(|v| v.is_nan()));
-        assert!(res.n_used.iter().all(|&c| c == 0));
         assert_eq!(res.stats.n_skipped, 4);
     }
 

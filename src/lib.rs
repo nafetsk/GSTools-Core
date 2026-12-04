@@ -24,8 +24,8 @@ pub mod variogram;
 #[pymodule]
 mod gstools_core {
     use crate::covmodel::CovModel;
-    use crate::krige::calc_field_krige_local;
     use crate::field::{summator, summator_fourier, summator_incompr};
+    use crate::krige::calc_field_krige_local;
     use crate::krige::{calculator_field_krige, calculator_field_krige_and_variance};
     use crate::variogram::{
         variogram_directional, variogram_ma_structured, variogram_structured,
@@ -127,11 +127,11 @@ mod gstools_core {
     /// Local kriging of one or many fields: `cond_val` has the shape
     /// `(n_cond, n_fields)` (one column per field, NaN = missing in that
     /// field; a single field is one column). Weights are cached per target
-    /// and neighbor mask. Returns `(field, error, n_used, stats)`, the arrays
-    /// with shape `(n_targets, n_fields)`.
+    /// and neighbor mask. Returns `(field, error, stats)`, the arrays with
+    /// shape `(n_targets, n_fields)`.
     ///
-    /// A target without neighbors (or fewer than `min_neighbors`) is NaN
-    /// with its count in `n_used`. Fields with `n_used <= unbiased + drift
+    /// A target without neighbors (or fewer than `min_neighbors`) is NaN,
+    /// counted in `stats["n_skipped"]`. Fields with `<= unbiased + drift
     /// terms` neighbors are kriged without drift (all drift terms dropped),
     /// counted in `stats["n_without_drift"]`.
     #[pyfunction(name = "calc_field_krige_local")]
@@ -158,7 +158,6 @@ mod gstools_core {
     ) -> PyResult<(
         Bound<'py, PyArray2<f64>>,
         Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<u32>>,
         Bound<'py, PyDict>,
     )> {
         let model = CovModel::from_json(cov_model_json)
@@ -188,7 +187,6 @@ mod gstools_core {
         Ok((
             res.field.into_pyarray(py),
             res.error.into_pyarray(py),
-            res.n_used.into_pyarray(py),
             stats,
         ))
     }
