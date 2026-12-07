@@ -155,7 +155,8 @@ pub struct LocalKrigeResult {
     /// [`drift_terms_used`]).
     pub field: Array2<f64>,
     /// Raw `rhs . weights` (not yet `sill - error`), NaN like `field`.
-    pub error: Array2<f64>,
+    /// `None` if the variance was not requested (`return_var = false`).
+    pub error: Option<Array2<f64>>,
     /// Statistics.
     pub stats: LocalKrigeStats,
 }
@@ -182,6 +183,8 @@ pub struct LocalKrigeResult {
 ///   conditioning point within this distance enters the local system
 /// * `min_neighbors` - fields with fewer available neighbors are left NaN
 ///   (values below 1 are treated as 1)
+/// * `return_var` - whether to return the error (kriging variance); without
+///   it, the error array is not allocated
 /// * `num_threads` - number of threads, `None` for rayon's global pool
 ///
 /// # Small neighborhoods
@@ -210,6 +213,7 @@ pub fn calc_field_krige_local(
     exact: bool,
     local_radius: f64,
     min_neighbors: usize,
+    return_var: bool,
     num_threads: Option<usize>,
 ) -> Result<LocalKrigeResult, KrigeError> {
     check_input(
@@ -238,11 +242,15 @@ pub fn calc_field_krige_local(
         unbiased,
         exact,
         min_neighbors: min_neighbors.max(1),
+        return_var,
         neighbors: &neighbors,
     };
 
     let mut field = Array2::from_elem((pnt_cnt, field_cnt), f64::NAN);
-    let mut error = Array2::from_elem((pnt_cnt, field_cnt), f64::NAN);
+    // without variance an empty (m, 0) array: every target still gets its
+    // (empty) row in the parallel loop below, but nothing is allocated
+    let error_cnt = if return_var { field_cnt } else { 0 };
+    let mut error = Array2::from_elem((pnt_cnt, error_cnt), f64::NAN);
 
     let stats = with_threads(num_threads, || {
         field
@@ -264,7 +272,7 @@ pub fn calc_field_krige_local(
 
     Ok(LocalKrigeResult {
         field,
-        error,
+        error: return_var.then_some(error),
         stats,
     })
 }
@@ -281,6 +289,7 @@ struct Context<'a> {
     unbiased: bool,
     exact: bool,
     min_neighbors: usize,
+    return_var: bool,
     neighbors: &'a Neighbors,
 }
 
@@ -385,7 +394,9 @@ fn krige_target(
 
         let entry = &entries[idx];
         field_row[t] = entry.apply(values);
-        error_row[t] = entry.error;
+        if ctx.return_var {
+            error_row[t] = entry.error;
+        }
     }
     stats.max_masks_per_target = index.len();
     Ok(stats)
@@ -599,6 +610,11 @@ mod tests {
         assert!((a - b).abs() <= 1e-10 * (1.0 + b.abs()), "{a} != {b}");
     }
 
+    /// The error of a result computed with `return_var = true`.
+    fn error_of(res: &LocalKrigeResult) -> &Array2<f64> {
+        res.error.as_ref().expect("variance was requested")
+    }
+
     fn same(a: &Array2<f64>, b: &Array2<f64>) -> bool {
         a.iter()
             .zip(b.iter())
@@ -668,6 +684,7 @@ mod tests {
                 false,
                 radius,
                 min_neighbors,
+                true,
                 num_threads,
             )
             .unwrap()
@@ -754,7 +771,7 @@ mod tests {
                     match data.reference(j, t, unbiased, RADIUS) {
                         Some((field, error)) => {
                             assert_close(res.field[[j, t]], field);
-                            assert_close(res.error[[j, t]], error);
+                            assert_close(error_of(&res)[[j, t]], error);
                         }
                         None => assert!(res.field[[j, t]].is_nan()),
                     }
@@ -781,12 +798,13 @@ mod tests {
                 false,
                 RADIUS,
                 1,
+                true,
                 None,
             )
             .unwrap();
             let column = |a: &Array2<f64>| a.slice(s![.., t..t + 1]).to_owned();
             assert!(same(&one.field, &column(&all.field)));
-            assert!(same(&one.error, &column(&all.error)));
+            assert!(same(error_of(&one), &column(error_of(&all))));
         }
     }
 
@@ -807,7 +825,7 @@ mod tests {
                 if n >= 1 && n <= p {
                     // without drift: identical to ordinary / simple kriging
                     assert_close(f, reference.field[[j, t]]);
-                    assert_close(res.error[[j, t]], reference.error[[j, t]]);
+                    assert_close(error_of(&res)[[j, t]], error_of(&reference)[[j, t]]);
                     dropped += 1;
                 }
             }
@@ -885,7 +903,7 @@ mod tests {
         data.cond_val.slice_mut(s![2.., 0]).fill(f64::NAN); // only 2 points with a value in field 0
         let res = data.run(true, FULL_RADIUS, 3, None);
         assert!(res.field.column(0).iter().all(|v| v.is_nan()));
-        assert!(res.error.column(0).iter().all(|v| v.is_nan()));
+        assert!(error_of(&res).column(0).iter().all(|v| v.is_nan()));
         assert!(res.field.slice(s![.., 1..]).iter().all(|v| v.is_finite()));
         assert_eq!(res.stats.n_skipped, 25);
     }
@@ -896,8 +914,35 @@ mod tests {
         data.target_pos = array![[1000.0], [1000.0]];
         let res = data.run(true, 1.0, 1, None);
         assert!(res.field.iter().all(|v| v.is_nan()));
-        assert!(res.error.iter().all(|v| v.is_nan()));
+        assert!(error_of(&res).iter().all(|v| v.is_nan()));
         assert_eq!(res.stats.n_skipped, 4);
+    }
+
+    #[test]
+    fn variance_is_optional() {
+        // without the variance: no error array, everything else identical
+        let data = make_data(40, 25, 30, 0.2, 11);
+        let with_var = data.run(true, RADIUS, 2, None);
+        let without_var = calc_field_krige_local(
+            data.cond_pos.view(),
+            data.cond_val.view(),
+            data.target_pos.view(),
+            &exponential(),
+            data.cond_err.view(),
+            data.drift_cond.view(),
+            data.drift_target.view(),
+            true,
+            false,
+            RADIUS,
+            2,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(without_var.error.is_none());
+        assert_eq!(error_of(&with_var).shape(), with_var.field.shape());
+        assert!(same(&without_var.field, &with_var.field));
+        assert_eq!(without_var.stats, with_var.stats);
     }
 
     #[test]
@@ -925,6 +970,7 @@ mod tests {
             false,
             RADIUS,
             1,
+            true,
             None,
         );
         assert!(matches!(res, Err(KrigeError::InvalidInput(_))));
@@ -961,6 +1007,7 @@ mod tests {
             exact,
             radius,
             1,
+            true,
             None,
         )
         .unwrap()
@@ -1004,7 +1051,7 @@ mod tests {
         let expected_error = rhs.dot(&weights);
 
         assert!((res.field[[0, 0]] - expected_field).abs() < 1e-8);
-        assert!((res.error[[0, 0]] - expected_error).abs() < 1e-8);
+        assert!((error_of(&res)[[0, 0]] - expected_error).abs() < 1e-8);
     }
 
     // `cond_pos`/`target_pos` being `ArrayView2` only fixes the array's

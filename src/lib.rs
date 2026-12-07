@@ -128,7 +128,8 @@ mod gstools_core {
     /// `(n_cond, n_fields)` (one column per field, NaN = missing in that
     /// field; a single field is one column). Weights are cached per target
     /// and neighbor mask. Returns `(field, error, stats)`, the arrays with
-    /// shape `(n_targets, n_fields)`.
+    /// shape `(n_targets, n_fields)`. `error` is `None` if `return_var` is
+    /// false (then it is not allocated).
     ///
     /// A target without neighbors (or fewer than `min_neighbors`) is NaN,
     /// counted in `stats["n_skipped"]`. Fields with `<= unbiased + drift
@@ -138,7 +139,7 @@ mod gstools_core {
     #[pyo3(signature = (
         cond_pos, cond_val, target_pos, cov_model_json, cond_err, drift_cond,
         drift_target, unbiased, exact, local_radius, min_neighbors=1,
-        num_threads=None
+        return_var=true, num_threads=None
     ))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn calc_field_krige_local_py<'py>(
@@ -154,10 +155,11 @@ mod gstools_core {
         exact: bool,
         local_radius: f64,
         min_neighbors: usize,
+        return_var: bool,
         num_threads: Option<usize>,
     ) -> PyResult<(
         Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<f64>>,
+        Option<Bound<'py, PyArray2<f64>>>,
         Bound<'py, PyDict>,
     )> {
         let model = CovModel::from_json(cov_model_json)
@@ -174,6 +176,7 @@ mod gstools_core {
             exact,
             local_radius,
             min_neighbors,
+            return_var,
             num_threads,
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -186,7 +189,7 @@ mod gstools_core {
         stats.set_item("max_masks_per_target", res.stats.max_masks_per_target)?;
         Ok((
             res.field.into_pyarray(py),
-            res.error.into_pyarray(py),
+            res.error.map(|error| error.into_pyarray(py)),
             stats,
         ))
     }
