@@ -517,9 +517,10 @@ impl FullSystem {
 
 /// Run `op` in a pool with `num_threads` threads, or in rayon's global
 /// pool if `None` (avoids building a new pool per call).
+///
+/// `op` and its result `R` are moved to/from a pool thread, so both must be
+/// `Send` (checked at compile time).
 fn with_threads<R, F>(num_threads: Option<usize>, op: F) -> R
-// `op` must not capture any non-`Send` data otherwise it will panic at runtime when rayon tries to move it to another thread
-// R must be `Send` because it will be returned from a rayon thread
 where
     R: Send,
     F: FnOnce() -> R + Send,
@@ -597,7 +598,7 @@ mod tests {
     use super::*;
     use crate::krige::solve::{solve_dense, solve_kriging};
     use crate::krige::test_util::{self, build_lhs, build_rhs, gaussian, Lcg};
-    use ndarray::{array, s, Array1};
+    use ndarray::{array, concatenate, s, Array1};
 
     const FULL_RADIUS: f64 = 1e6;
     const RADIUS: f64 = 4.0;
@@ -1021,6 +1022,62 @@ mod tests {
         let target_pos = cond_pos.column(0).to_owned().insert_axis(Axis(1));
         let res = krige_one(&model, &cond_pos, &cond_val, &target_pos, 0.0, true, 100.0);
         assert!((res.field[[0, 0]] - cond_val[[0, 0]]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_mode_with_nugget_uses_the_gstools_zero_distance() {
+        // exact kriging with a nugget (cond_err = nugget, as gstools'
+        // "exact=True"): only the nugget on the RHS at distance "0"
+        // reproduces the value; like gstools, distances up to
+        // ZERO_DIST_TOL count as 0
+        let model = gaussian(2.0, 3.0, 0.5);
+        let (cond_pos, cond_val) = scattered_cond();
+        for (offset, exact) in [(0.0, true), (1e-12, true), (1e-3, false)] {
+            let target_pos = cond_pos.column(0).mapv(|v| v + offset).insert_axis(Axis(1));
+            let res = krige_one(&model, &cond_pos, &cond_val, &target_pos, 0.5, true, 100.0);
+            let diff = (res.field[[0, 0]] - cond_val[[0, 0]]).abs();
+            assert_eq!(diff < 1e-6, exact, "offset {offset}: diff {diff}");
+        }
+    }
+
+    #[test]
+    fn duplicate_points_without_nugget_share_their_weight() {
+        // Two conditioning points at the same position without nugget make
+        // the covariance matrix singular. As global kriging with the pseudo
+        // inverse, the duplicates share the weight: the result equals
+        // kriging without the duplicates, with the mean of their values.
+        // (Rounding makes the zero pivot tiny but nonzero, see PIVOT_EPS.)
+        for model in [
+            gaussian(1.0, 3.0, 0.0),
+            test_util::exponential(1.0, 3.0, 0.0),
+        ] {
+            let mut rng = Lcg(7);
+            let pos = Array2::from_shape_fn((2, 30), |_| rng.uniform(0.0, 10.0));
+            let val = Array2::from_shape_fn((30, 1), |_| rng.uniform(-1.0, 1.0));
+            let targets = Array2::from_shape_fn((2, 25), |_| rng.uniform(0.0, 10.0));
+            // the first 3 points twice, the copies with values + 1
+            let dup_pos = concatenate![Axis(1), pos, pos.slice(s![.., ..3])];
+            let dup_val = concatenate![Axis(0), val, val.slice(s![..3, ..]).mapv(|v| v + 1.0)];
+            let mut mean_val = val.clone();
+            mean_val.slice_mut(s![..3, ..]).mapv_inplace(|v| v + 0.5);
+
+            let res = krige_one(
+                &model,
+                &dup_pos,
+                &dup_val,
+                &targets,
+                0.0,
+                false,
+                FULL_RADIUS,
+            );
+            let reference = krige_one(&model, &pos, &mean_val, &targets, 0.0, false, FULL_RADIUS);
+            for j in 0..25 {
+                let (f, f_ref) = (res.field[[j, 0]], reference.field[[j, 0]]);
+                assert!((f - f_ref).abs() < 1e-6, "target {j}: {f} != {f_ref}");
+                let (e, e_ref) = (error_of(&res)[[j, 0]], error_of(&reference)[[j, 0]]);
+                assert!((e - e_ref).abs() < 1e-6, "target {j}: {e} != {e_ref}");
+            }
+        }
     }
 
     #[test]

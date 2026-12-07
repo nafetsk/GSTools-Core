@@ -1,7 +1,7 @@
 //! Linear algebra for the local kriging systems. Knows nothing about
 //! kriging itself (layout and drift rule: [`crate::krige::local`]).
 //!
-//! //! A kriging system with `k` neighbors and `p` constraints (unbiasedness
+//! A kriging system with `k` neighbors and `p` constraints (unbiasedness
 //! and drift terms) has the saddle-point form
 //!
 //! ```text
@@ -24,18 +24,19 @@
 //! well (if `F` has full column rank), so it is solved by Cholesky too.
 //! Both factorizations use `faer` single-threaded (callers parallelize over
 //! target points) and per-thread buffers, so a solve does not allocate.
-//! If `C` or `S` is not positive definite, or `S` is nearly singular (see
-//! `SCHUR_EPS`; e.g. two neighbors at the same position, or a drift with
-//! the same value at all neighbors) [`solve_saddle_point`] falls back to
+//! If `C` or `S` is not positive definite or nearly singular (a pivot not
+//! larger than `PIVOT_EPS` times the largest diagonal entry; e.g. two
+//! neighbors at the same position without nugget, or a drift with the same
+//! value at all neighbors) [`solve_saddle_point`] falls back to
 //! [`solve_dense`] (LU, then SVD least squares).
 //!
 //! Entry points:
 //! * [`solve_saddle_point`] - the system given by entry functions (used by
 //!   local kriging)
-//! * [`solve_kriging`] - the same for an assembled matrix; not used by the
-//!   production code anymore, kept as a reference for the tests (with
-//!   `build_lhs` / `build_rhs` in `krige/test_util.rs`)
 //! * [`solve_dense`] - general dense solver, the fallback
+//! * `solve_kriging` (tests only) - the same as `solve_saddle_point` for an
+//!   assembled matrix, a reference for the tests (with `build_lhs` /
+//!   `build_rhs` in `krige/test_util.rs`)
 
 use std::cell::RefCell;
 
@@ -48,13 +49,27 @@ use faer::linalg::solvers::{PartialPivLu, Solve, Svd};
 use faer::{Mat, MatMut, MatRef, Par};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
-/// Relative pivot tolerance for the Schur complement `S`: its Cholesky
-/// factorization is rejected if a pivot `L_ii^2` is not larger than
-/// `SCHUR_EPS` times the largest diagonal entry of `S`. Cholesky alone only
-/// fails for pivots `<= 0`; this also catches a nearly rank-deficient `F`
-/// (e.g. drift values that are equal up to rounding), which would give huge
-/// Lagrange multipliers.
-const SCHUR_EPS: f64 = 1e-12;
+/// Relative pivot tolerance of the factorizations: a Cholesky factorization
+/// of `C` or `S` is rejected if a pivot `L_ii^2` is not larger than
+/// `PIVOT_EPS` times the largest diagonal entry of the matrix, and the LU of
+/// [`solve_dense`] if a pivot `|U_ii|` is not larger than `PIVOT_EPS` times
+/// the largest one.
+///
+/// The factorizations alone only fail for pivots that are `<= 0` (or
+/// exactly 0), but rounding turns the zero pivot of a singular matrix into
+/// a tiny nonzero one. Without this check, two neighbors at the same
+/// position (no nugget) or drift values that are equal up to rounding pass
+/// as regular systems and give huge weights / Lagrange multipliers.
+const PIVOT_EPS: f64 = 1e-12;
+
+/// Whether the pivots `L_ii^2` of a Cholesky factor are all clearly
+/// positive relative to `scale`, the largest diagonal entry of the
+/// factorized matrix (see [`PIVOT_EPS`]).
+fn pivots_ok(l: MatRef<'_, f64>, scale: f64) -> bool {
+    scale > 0.0
+        && scale.is_finite()
+        && (0..l.nrows()).all(|i| l[(i, i)] * l[(i, i)] > PIVOT_EPS * scale)
+}
 
 /// Reusable buffers for [`solve_cholesky_schur`].
 #[derive(Default)]
@@ -126,10 +141,12 @@ fn solve_cholesky_schur(
 
     // C (lower triangle) and [F | r], column-major
     ws.c.resize(k * k, 0.0);
+    let mut c_scale = 0.0f64; // largest diagonal entry of C
     for b in 0..k {
         for a in b..k {
             ws.c[a + b * k] = cov(a, b);
         }
+        c_scale = c_scale.max(ws.c[b + b * k]);
     }
     ws.y.resize(k * nrhs, 0.0);
     for q in 0..p {
@@ -139,7 +156,8 @@ fn solve_cholesky_schur(
     }
     ws.y[p * k..(p + 1) * k].copy_from_slice(&rhs[..k]);
 
-    // C = L L^T, then [Y | z] = C^-1 [F | r]
+    // C = L L^T, rejected if not positive definite or nearly singular (see
+    // PIVOT_EPS), then [Y | z] = C^-1 [F | r]
     let mut c = MatMut::from_column_major_slice_mut(ws.c.as_mut_slice(), k, k);
     if cholesky_in_place(
         c.as_mut(),
@@ -153,6 +171,9 @@ fn solve_cholesky_schur(
         return false;
     }
     let l = MatRef::from_column_major_slice(ws.c.as_slice(), k, k);
+    if !pivots_ok(l, c_scale) {
+        return false;
+    }
     let ymat = MatMut::from_column_major_slice_mut(ws.y.as_mut_slice(), k, nrhs);
     solve_in_place(l, ymat, Par::Seq, stack);
 
@@ -171,11 +192,8 @@ fn solve_cholesky_schur(
             scale = scale.max(ws.s[b + b * p]);
             ws.t[b] = (0..k).map(|i| con(i, b) * z[i]).sum::<f64>() - rhs[k + b];
         }
-        if scale <= 0.0 || !scale.is_finite() {
-            return false;
-        }
         // S = L_S L_S^T, rejected if not positive definite or nearly
-        // singular (see SCHUR_EPS)
+        // singular (see PIVOT_EPS)
         let mut smat = MatMut::from_column_major_slice_mut(ws.s.as_mut_slice(), p, p);
         if cholesky_in_place(
             smat.as_mut(),
@@ -189,7 +207,7 @@ fn solve_cholesky_schur(
             return false;
         }
         let ls = MatRef::from_column_major_slice(ws.s.as_slice(), p, p);
-        if (0..p).any(|i| ls[(i, i)] * ls[(i, i)] <= SCHUR_EPS * scale) {
+        if !pivots_ok(ls, scale) {
             return false;
         }
         // mu = S^-1 t
@@ -245,14 +263,16 @@ pub fn solve_saddle_point(
     Ok(())
 }
 
-/// **Not used by the production code anymore**, kept as a reference for the
-/// tests (together with `build_lhs` / `build_rhs` in `krige/test_util.rs`).
+/// **Tests only**: not used by the production code anymore, kept as a
+/// reference for the tests (together with `build_lhs` / `build_rhs` in
+/// `krige/test_util.rs`).
 ///
 /// Solve an assembled local kriging system in the layout of
 /// the local kriging system (see [`crate::krige::local`]): the first `k`
 /// rows/columns are the neighbors, the rest the constraints. `lhs` must be
 /// symmetric. See [`solve_saddle_point`].
-pub fn solve_kriging(
+#[cfg(test)]
+pub(crate) fn solve_kriging(
     lhs: ArrayView2<'_, f64>,
     rhs: ArrayView1<'_, f64>,
     k: usize,
@@ -285,9 +305,9 @@ const LSTSQ_EPS: f64 = 1e-12;
 /// solver is its fallback when that fails (e.g. two neighbors at the same
 /// position).
 ///
-/// 1. `faer`'s partial-pivoted `LU`. Accepted unless a pivot is *exactly*
-///    zero or the result is not finite (no tolerance, so a numerically
-///    near-singular system can still pass).
+/// 1. `faer`'s partial-pivoted `LU`. Accepted if every pivot `|U_ii|` is
+///    larger than `PIVOT_EPS` times the largest one and the result is
+///    finite (a rounded zero pivot of a singular matrix is not exactly 0).
 /// 2. Otherwise a least-squares solve via the SVD pseudo-inverse
 ///    (`x = V S^+ U^T b`, singular values not above `LSTSQ_EPS` (1e-12) are
 ///    treated as zero), as NumPy's `lstsq` in the Python prototype. It
@@ -309,7 +329,8 @@ pub fn solve_dense(
     // 1. LU with partial pivoting
     let lu = PartialPivLu::new(a_f.as_ref());
     let u = lu.U();
-    if (0..n).all(|i| u[(i, i)] != 0.0) {
+    let u_scale = (0..n).map(|i| u[(i, i)].abs()).fold(0.0f64, f64::max);
+    if (0..n).all(|i| u[(i, i)].abs() > PIVOT_EPS * u_scale) {
         let mut x = Mat::<f64>::from_fn(n, 1, |r, _| b[r]);
         lu.solve_in_place(x.as_mut());
         if x.col(0).iter().all(|v| v.is_finite()) {
@@ -466,7 +487,7 @@ mod tests {
         // drift column = 5 * unbiasedness column (+ tiny noise): F has
         // (nearly) rank 1, S is (nearly) singular. Cholesky itself fails for
         // 0 and 1e-13; for 1e-7 it succeeds with a tiny positive pivot that
-        // only the SCHUR_EPS check rejects.
+        // only the PIVOT_EPS check rejects.
         for noise in [0.0, 1e-13, 1e-7] {
             let (mut lhs, rhs) = system(12, 2, 21);
             let mut r = Lcg(5);

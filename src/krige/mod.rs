@@ -32,7 +32,7 @@ mod test_util;
 
 pub use global::{calculator_field_krige, calculator_field_krige_and_variance};
 pub use local::{calc_field_krige_local, drift_terms_used, LocalKrigeResult, LocalKrigeStats};
-pub use solve::{solve_dense, solve_kriging, SingularSystem};
+pub use solve::{solve_dense, SingularSystem};
 
 /// Errors of local kriging.
 #[derive(Debug, Clone, PartialEq, Eq)]

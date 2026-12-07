@@ -1,10 +1,10 @@
 //! Runtime covariance models.
 //!
 //! A [`CovModel`] is *built* from a [`CovModelSpec`] via [`CovModel::build`],
-//! which validates the raw parameters and precomputes everything that would
-//! otherwise be recomputed on every one of the O(n²) pairwise evaluations
-//! needed to fill a kriging LHS/RHS: the rescaled length scale, and for
-//! Matérn the polynomial coefficients of the half-integer closed form.
+//! which validates the raw parameters and precomputes what would otherwise
+//! be recomputed on every one of the O(n²) pairwise evaluations needed to
+//! fill a kriging LHS/RHS: the rescaled length scale, and for Matérn
+//! `sqrt(nu)`.
 //!
 //! Formulas follow gstools' own `CovModel.cor` convention exactly (see
 //! `gstools/covmodel/models.py`): `correlation(r) = cor(r / len_rescaled)`,
@@ -14,21 +14,28 @@
 use crate::covmodel_spec::CovModelSpec;
 use std::fmt;
 
+/// Invalid parameter of a covariance model (holds the rejected value).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelError {
+    /// `var` is not finite and `>= 0`
     InvalidVar(f64),
+    /// `len_scale` is not finite and `> 0`
     InvalidLenScale(f64),
+    /// `nugget` is not finite and `>= 0`
     InvalidNugget(f64),
+    /// `nu` is not finite and `> 0`
     InvalidNu(f64),
 }
 
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidVar(v) => write!(f, "var must be >= 0, got {v}"),
-            Self::InvalidLenScale(v) => write!(f, "len_scale must be > 0, got {v}"),
-            Self::InvalidNugget(v) => write!(f, "nugget must be >= 0, got {v}"),
-            Self::InvalidNu(v) => write!(f, "nu must be > 0, got {v}"),
+            Self::InvalidVar(v) => write!(f, "var must be finite and >= 0, got {v}"),
+            Self::InvalidLenScale(v) => {
+                write!(f, "len_scale must be finite and > 0, got {v}")
+            }
+            Self::InvalidNugget(v) => write!(f, "nugget must be finite and >= 0, got {v}"),
+            Self::InvalidNu(v) => write!(f, "nu must be finite and > 0, got {v}"),
         }
     }
 }
@@ -41,7 +48,9 @@ impl std::error::Error for ModelError {}
 /// rejects the parameters it describes.
 #[derive(Debug)]
 pub enum CovModelJsonError {
+    /// The JSON is malformed or doesn't match [`CovModelSpec`].
     Json(serde_json::Error),
+    /// The parameters are invalid.
     Model(ModelError),
 }
 
@@ -74,28 +83,55 @@ fn gaussian_rescale() -> f64 {
     std::f64::consts::PI.sqrt() / 2.0
 }
 
+/// Distances (isometrized, Euclidean) up to this value count as zero for
+/// the nugget at the origin ([`CovModel::cov_nugget`],
+/// [`CovModel::variogram`]). Same as gstools, which uses `np.isclose(r, 0)`
+/// (default `atol = 1e-8`).
+pub const ZERO_DIST_TOL: f64 = 1e-8;
+
+/// A validated covariance model, built via [`CovModel::build`] or
+/// [`CovModel::from_json`]. Distances are isotropic (positions already
+/// isometrized).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CovModel {
+    /// Gaussian model, `cor(h) = exp(-h^2)`.
     Gaussian {
+        /// variance (sill without nugget)
         var: f64,
+        /// `len_scale / rescale`
         len_rescaled: f64,
+        /// nugget
         nugget: f64,
     },
+    /// Exponential model, `cor(h) = exp(-h)`.
     Exponential {
+        /// variance (sill without nugget)
         var: f64,
+        /// `len_scale / rescale`
         len_rescaled: f64,
+        /// nugget
         nugget: f64,
     },
+    /// Matérn model with smoothness `nu`.
     Matern {
+        /// variance (sill without nugget)
         var: f64,
+        /// `len_scale / rescale`
         len_rescaled: f64,
+        /// nugget
         nugget: f64,
+        /// smoothness parameter
         nu: f64,
+        /// `sqrt(nu)`, precomputed
         sqrt_nu: f64,
     },
+    /// Spherical model, `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0.
     Spherical {
+        /// variance (sill without nugget)
         var: f64,
+        /// `len_scale / rescale`
         len_rescaled: f64,
+        /// nugget
         nugget: f64,
     },
 }
@@ -139,6 +175,8 @@ impl CovModel {
         Ok(Self::build(spec)?)
     }
 
+    /// Validate the parameters of `spec` and precompute the rescaled length
+    /// scale (and `sqrt(nu)` for Matérn).
     pub fn build(spec: CovModelSpec) -> Result<Self, ModelError> {
         match spec {
             CovModelSpec::Gaussian {
@@ -172,7 +210,7 @@ impl CovModel {
                 nu,
             } => {
                 check_common(var, len_scale, nugget)?;
-                if nu.is_nan() || nu <= 0.0 {
+                if !(nu.is_finite() && nu > 0.0) {
                     return Err(ModelError::InvalidNu(nu));
                 }
                 Ok(Self::Matern {
@@ -252,9 +290,10 @@ impl CovModel {
 
     /// Isotropic variogram respecting the nugget at `r = 0` (matches
     /// gstools' `vario_nugget`: exactly 0 at the origin, `var + nugget -
-    /// covariance(r)` elsewhere).
+    /// covariance(r)` elsewhere). `|r| <= ZERO_DIST_TOL` counts as the
+    /// origin, as in gstools.
     pub fn variogram(&self, r: f64) -> f64 {
-        if r == 0.0 {
+        if r.abs() <= ZERO_DIST_TOL {
             0.0
         } else {
             self.var() + self.nugget() - self.covariance(r)
@@ -271,9 +310,10 @@ impl CovModel {
     /// in (matches gstools' `cov_nugget`: `sill()` at the origin,
     /// `covariance(r)` everywhere else). Used for the "exact" kriging
     /// variant, where a target point coinciding with a conditioning point
-    /// must reproduce that point's value exactly.
+    /// must reproduce that point's value exactly. `|r| <= ZERO_DIST_TOL`
+    /// counts as the origin, as in gstools.
     pub fn cov_nugget(&self, r: f64) -> f64 {
-        if r == 0.0 {
+        if r.abs() <= ZERO_DIST_TOL {
             self.sill()
         } else {
             self.covariance(r)
@@ -281,14 +321,16 @@ impl CovModel {
     }
 }
 
+/// Parameters shared by all models. Written as `!(valid)` so that NaN is
+/// rejected as well (every comparison with NaN is false).
 fn check_common(var: f64, len_scale: f64, nugget: f64) -> Result<(), ModelError> {
-    if var < 0.0 {
+    if !(var.is_finite() && var >= 0.0) {
         return Err(ModelError::InvalidVar(var));
     }
-    if len_scale <= 0.0 {
+    if !(len_scale.is_finite() && len_scale > 0.0) {
         return Err(ModelError::InvalidLenScale(len_scale));
     }
-    if nugget < 0.0 {
+    if !(nugget.is_finite() && nugget >= 0.0) {
         return Err(ModelError::InvalidNugget(nugget));
     }
     Ok(())
@@ -426,7 +468,7 @@ mod tests {
             }
         }
     }
-        #[test]
+    #[test]
     fn spherical_matches_reference() {
         // cor(h) = 1 - 1.5 h + 0.5 h^3 for h < 1, else 0; rescale = 1, so
         // with len_scale = 2 the support ends at r = 2.
@@ -507,6 +549,55 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, ModelError::InvalidNu(nu));
         }
+    }
+
+    #[test]
+    fn rejects_nan_and_infinite_parameters() {
+        let spec = |var, len_scale, nugget| CovModelSpec::Exponential {
+            var,
+            len_scale,
+            nugget,
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                CovModel::build(spec(bad, 1.0, 0.0)),
+                Err(ModelError::InvalidVar(_))
+            ));
+            assert!(matches!(
+                CovModel::build(spec(1.0, bad, 0.0)),
+                Err(ModelError::InvalidLenScale(_))
+            ));
+            assert!(matches!(
+                CovModel::build(spec(1.0, 1.0, bad)),
+                Err(ModelError::InvalidNugget(_))
+            ));
+            assert!(matches!(
+                CovModel::build(CovModelSpec::Matern {
+                    var: 1.0,
+                    len_scale: 1.0,
+                    nugget: 0.0,
+                    nu: bad,
+                }),
+                Err(ModelError::InvalidNu(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn nugget_at_origin_uses_the_gstools_tolerance() {
+        // gstools treats |r| <= 1e-8 as the origin (np.isclose(r, 0))
+        let model = build(CovModelSpec::Exponential {
+            var: 1.0,
+            len_scale: 2.0,
+            nugget: 0.3,
+        });
+        for r in [0.0, 1e-12, -1e-12, ZERO_DIST_TOL] {
+            assert_eq!(model.cov_nugget(r), model.sill());
+            assert_eq!(model.variogram(r), 0.0);
+        }
+        let r = 2.0 * ZERO_DIST_TOL;
+        assert_eq!(model.cov_nugget(r), model.covariance(r));
+        assert!(model.variogram(r) > 0.3);
     }
 
     #[test]
