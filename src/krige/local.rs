@@ -6,10 +6,10 @@
 //! norm. Unlike global kriging (see [`crate::krige::global`]) every
 //! neighborhood is a different small system that needs its own solve.
 //!
-//! The conditioning values are a matrix `(n, T)`: one column per field (e.g.
-//! one time step of measurements at the conditioning points), NaN marks a
-//! missing value in that field. A
-//! single field is the case `T = 1`.
+//! The conditioning values are a matrix `(T, n)` : one row per field 
+// (e.g. one time step of measurements at the
+//! conditioning points), NaN marks a missing value in that field. A single
+//! field is the case `T = 1`. The results have the same layout `(T, m)`.
 //!
 //! For one target point the kriging weights depend on positions, covariance
 //! model, drift and *which neighbors have data* -- never on the values. So
@@ -23,11 +23,11 @@
 //!     for each field t:
 //!         key = which neighbors have data at t      <- bitset
 //!         weights = cache[key] or solve(sub-system of the full matrix)
-//!         field[j, t] = weights . values
+//!         field[t, j] = weights . values
 //! ```
 //!
 //! Each target is handled by one task from start to end and writes only
-//! its own output row, so there is no synchronization between threads,
+//! its own output column, so there is no synchronization between threads,
 //! and the cache only lives while that target is processed.
 //!
 //! # Layout of a local system
@@ -146,7 +146,7 @@ impl LocalKrigeStats {
 }
 
 /// Output of [`calc_field_krige_local`]. All arrays have the shape
-/// `(m, T)`: one row per target point, one column per field.
+/// `(T, m)`: one row per field, one column per target point
 #[derive(Debug, Clone)]
 pub struct LocalKrigeResult {
     /// Raw kriging estimate, NaN where fewer than `min_neighbors` were
@@ -167,7 +167,7 @@ pub struct LocalKrigeResult {
 ///
 /// # Arguments
 /// * `cond_pos` - isometrized conditioning positions, shape `(dim, n)`
-/// * `cond_val` - centered conditioning values, shape `(n, T)` (one column
+/// * `cond_val` - centered conditioning values, shape `(T, n)` (one row
 ///   per field, `T = 1` for a single field); non-finite values (NaN) mark a
 ///   missing value for that field only
 /// * `target_pos` - isometrized target positions, shape `(dim, m)`
@@ -226,7 +226,7 @@ pub fn calc_field_krige_local(
         local_radius,
     )?;
     let pnt_cnt = target_pos.ncols();
-    let field_cnt = cond_val.ncols();
+    let field_cnt = cond_val.nrows();
 
     // neighborhoods are searched among *all* conditioning points
     let neighbors = Neighbors::new(cond_pos, local_radius)?;
@@ -246,26 +246,27 @@ pub fn calc_field_krige_local(
         neighbors: &neighbors,
     };
 
-    let mut field = Array2::from_elem((pnt_cnt, field_cnt), f64::NAN);
-    // without variance an empty (m, 0) array: every target still gets its
-    // (empty) row in the parallel loop below, but nothing is allocated
+    let mut field = Array2::from_elem((field_cnt, pnt_cnt), f64::NAN);
+    // without variance an empty (0, m) array: every target still gets its
+    // (empty) column in the parallel loop below, but nothing is allocated
     let error_cnt = if return_var { field_cnt } else { 0 };
-    let mut error = Array2::from_elem((pnt_cnt, error_cnt), f64::NAN);
+    let mut error = Array2::from_elem((error_cnt, pnt_cnt), f64::NAN);
 
     let stats = with_threads(num_threads, || {
         field
-            // yields `ArrayViewMut1` for each row
-            // row = one target over all fields
-            .axis_iter_mut(Axis(0))
+            // yields `ArrayViewMut1` for each column
+            // column = one target over all fields (rayon hands each thread a
+            // contiguous range of targets, so threads rarely share cache lines)
+            .axis_iter_mut(Axis(1))
             .into_par_iter()
-            // zip the two output arrays so that each task gets one row of each
-            .zip(error.axis_iter_mut(Axis(0)))
+            // zip the two output arrays so that each task gets one column of each
+            .zip(error.axis_iter_mut(Axis(1)))
             .enumerate()
             // adds the target index `j` to each task
-            .map(|(j, (field_row, error_row))| {
+            .map(|(j, (field_col, error_col))| {
                 // process the target point for all fields
-                // returns stats but writes the output rows directly
-                krige_target(&ctx, j, field_row, error_row)
+                // returns stats but writes the output columns directly
+                krige_target(&ctx, j, field_col, error_col)
             })
             .try_reduce(LocalKrigeStats::default, |a, b| Ok(a.merge(b)))
     })?;
@@ -315,20 +316,20 @@ impl CacheEntry {
     }
 }
 
-/// Process one target point for all fields, writing its output rows.
+/// Process one target point for all fields, writing its output columns.
 fn krige_target(
     ctx: &Context<'_>,
     j: usize,
-    mut field_row: ArrayViewMut1<'_, f64>,
-    mut error_row: ArrayViewMut1<'_, f64>,
+    mut field_col: ArrayViewMut1<'_, f64>,
+    mut error_col: ArrayViewMut1<'_, f64>,
 ) -> Result<LocalKrigeStats, KrigeError> {
     let mut stats = LocalKrigeStats::default();
-    let field_cnt = field_row.len();
+    let field_cnt = field_col.len();
 
     // --- once per target: neighbors (sorted by distance) -----------------
     let (nbrs, dists) = ctx.neighbors.within(ctx.target_pos.column(j));
     if nbrs.is_empty() {
-        // no neighbors: the whole row stays NaN
+        // no neighbors: the whole column stays NaN
         stats.n_skipped = field_cnt;
         return Ok(stats);
     }
@@ -349,7 +350,7 @@ fn krige_target(
 
     // Loop over all fields, compute the availability key and either reuse weights or solve a new system.
     for t in 0..field_cnt {
-        let values = ctx.cond_val.column(t);
+        let values = ctx.cond_val.row(t);
         let count = availability_key(values, &nbrs, &mut key);
         if count < ctx.min_neighbors {
             stats.n_skipped += 1;
@@ -393,9 +394,9 @@ fn krige_target(
         last_idx = Some(idx);
 
         let entry = &entries[idx];
-        field_row[t] = entry.apply(values);
+        field_col[t] = entry.apply(values);
         if ctx.return_var {
-            error_row[t] = entry.error;
+            error_col[t] = entry.error;
         }
     }
     stats.max_masks_per_target = index.len();
@@ -553,10 +554,10 @@ fn check_input(
             target_pos.nrows()
         ));
     }
-    if cond_val.nrows() != n {
+    if cond_val.ncols() != n {
         return err(format!(
-            "cond_val has {} rows, expected one per conditioning point ({n})",
-            cond_val.nrows()
+            "cond_val has {} columns, expected one per conditioning point ({n})",
+            cond_val.ncols()
         ));
     }
     if cond_err.len() != n {
@@ -638,7 +639,7 @@ mod tests {
         let mut rng = Lcg(seed);
         let cond_pos = Array2::from_shape_fn((2, n), |_| rng.uniform(0.0, 10.0));
         let target_pos = Array2::from_shape_fn((2, m), |_| rng.uniform(0.0, 10.0));
-        let cond_val = Array2::from_shape_fn((n, t), |_| {
+        let cond_val = Array2::from_shape_fn((t, n), |_| {
             let v = rng.uniform(-1.0, 1.0);
             if rng.uniform(0.0, 1.0) < missing {
                 f64::NAN
@@ -697,7 +698,7 @@ mod tests {
         fn available(&self, j: usize, t: usize, radius: f64) -> Vec<usize> {
             (0..self.cond_pos.ncols())
                 .filter(|&i| {
-                    self.cond_val[[i, t]].is_finite()
+                    self.cond_val[[t, i]].is_finite()
                         && euclidean_dist(self.cond_pos.column(i), self.target_pos.column(j))
                             <= radius
                 })
@@ -738,7 +739,7 @@ mod tests {
                 self.drift_target.slice(s![..drift_no, j]),
             );
             let w = solve_kriging(lhs.view(), rhs.view(), k).unwrap();
-            let field = (0..k).map(|a| w[a] * self.cond_val[[avail[a], t]]).sum();
+            let field = (0..k).map(|a| w[a] * self.cond_val[[t, avail[a]]]).sum();
             Some((field, rhs.dot(&w)))
         }
     }
@@ -767,14 +768,14 @@ mod tests {
             let data = make_data(40, 25, 30, 0.2, 1);
             let data = if drift { data } else { data.without_drift() };
             let res = data.run(unbiased, RADIUS, 1, None);
-            for t in 0..data.cond_val.ncols() {
+            for t in 0..data.cond_val.nrows() {
                 for j in 0..data.target_pos.ncols() {
                     match data.reference(j, t, unbiased, RADIUS) {
                         Some((field, error)) => {
-                            assert_close(res.field[[j, t]], field);
-                            assert_close(error_of(&res)[[j, t]], error);
+                            assert_close(res.field[[t, j]], field);
+                            assert_close(error_of(&res)[[t, j]], error);
                         }
-                        None => assert!(res.field[[j, t]].is_nan()),
+                        None => assert!(res.field[[t, j]].is_nan()),
                     }
                 }
             }
@@ -782,14 +783,14 @@ mod tests {
     }
 
     #[test]
-    fn single_field_equals_its_column_of_a_multi_field_call() {
+    fn single_field_equals_its_row_of_a_multi_field_call() {
         // a single field is just T = 1: identical to the bit
         let data = make_data(40, 25, 6, 0.2, 10);
         let all = data.run(true, RADIUS, 1, None);
         for t in 0..6 {
             let one = calc_field_krige_local(
                 data.cond_pos.view(),
-                data.cond_val.slice(s![.., t..t + 1]),
+                data.cond_val.slice(s![t..t + 1, ..]),
                 data.target_pos.view(),
                 &exponential(),
                 data.cond_err.view(),
@@ -803,9 +804,9 @@ mod tests {
                 None,
             )
             .unwrap();
-            let column = |a: &Array2<f64>| a.slice(s![.., t..t + 1]).to_owned();
-            assert!(same(&one.field, &column(&all.field)));
-            assert!(same(error_of(&one), &column(error_of(&all))));
+            let row = |a: &Array2<f64>| a.slice(s![t..t + 1, ..]).to_owned();
+            assert!(same(&one.field, &row(&all.field)));
+            assert!(same(error_of(&one), &row(error_of(&all))));
         }
     }
 
@@ -821,12 +822,12 @@ mod tests {
             let res = data.run(unbiased, SMALL, 1, None);
             let reference = no_drift.run(unbiased, SMALL, 1, None);
             let mut dropped = 0;
-            for ((j, t), &f) in res.field.indexed_iter() {
+            for ((t, j), &f) in res.field.indexed_iter() {
                 let n = data.available(j, t, SMALL).len();
                 if n >= 1 && n <= p {
                     // without drift: identical to ordinary / simple kriging
-                    assert_close(f, reference.field[[j, t]]);
-                    assert_close(error_of(&res)[[j, t]], error_of(&reference)[[j, t]]);
+                    assert_close(f, reference.field[[t, j]]);
+                    assert_close(error_of(&res)[[t, j]], error_of(&reference)[[t, j]]);
                     dropped += 1;
                 }
             }
@@ -842,7 +843,7 @@ mod tests {
         // value (ordinary kriging, weight 1), not an error
         let data = Data {
             cond_pos: Array2::from_shape_vec((2, 1), vec![1.0, 1.0]).unwrap(),
-            cond_val: Array2::from_shape_vec((1, 2), vec![3.5, -2.0]).unwrap(),
+            cond_val: Array2::from_shape_vec((2, 1), vec![3.5, -2.0]).unwrap(),
             target_pos: Array2::from_shape_vec((2, 1), vec![1.5, 1.0]).unwrap(),
             cond_err: Array1::from_elem(1, 0.0),
             drift_cond: Array2::from_shape_vec((1, 1), vec![200.0]).unwrap(),
@@ -850,7 +851,7 @@ mod tests {
         };
         let res = data.run(true, FULL_RADIUS, 1, None);
         assert_close(res.field[[0, 0]], 3.5);
-        assert_close(res.field[[0, 1]], -2.0);
+        assert_close(res.field[[1, 0]], -2.0);
         assert_eq!(res.stats.n_without_drift, 2);
     }
 
@@ -868,7 +869,7 @@ mod tests {
         // matches, but the hash map finds the mask of two fields before
         let mut data = make_data(40, 25, 30, 0.0, 4);
         for t in 0..30 {
-            data.cond_val[[t % 2, t]] = f64::NAN;
+            data.cond_val[[t, t % 2]] = f64::NAN;
         }
         let stats = data.run(true, FULL_RADIUS, 1, None).stats;
         assert_eq!(stats.n_solves, 2 * 25);
@@ -889,23 +890,23 @@ mod tests {
             data.cond_pos[[1, i]] = 0.0;
         }
         data.target_pos = array![[0.0], [0.0]];
-        data.cond_val[[70, 1]] = f64::NAN; // fields 0 and 2 equal, 1 differs
+        data.cond_val[[1, 70]] = f64::NAN; // fields 0 and 2 equal, 1 differs
         let data = data.without_drift();
         let res = data.run(true, FULL_RADIUS, 1, None);
         assert_eq!(res.stats.n_solves, 2);
         assert_eq!(res.stats.n_hits_hash, 1);
         let (field, _) = data.reference(0, 1, true, FULL_RADIUS).unwrap();
-        assert_close(res.field[[0, 1]], field);
+        assert_close(res.field[[1, 0]], field);
     }
 
     #[test]
     fn too_few_neighbors_give_nan() {
         let mut data = make_data(40, 25, 5, 0.0, 6);
-        data.cond_val.slice_mut(s![2.., 0]).fill(f64::NAN); // only 2 points with a value in field 0
+        data.cond_val.slice_mut(s![0, 2..]).fill(f64::NAN); // only 2 points with a value in field 0
         let res = data.run(true, FULL_RADIUS, 3, None);
-        assert!(res.field.column(0).iter().all(|v| v.is_nan()));
-        assert!(error_of(&res).column(0).iter().all(|v| v.is_nan()));
-        assert!(res.field.slice(s![.., 1..]).iter().all(|v| v.is_finite()));
+        assert!(res.field.row(0).iter().all(|v| v.is_nan()));
+        assert!(error_of(&res).row(0).iter().all(|v| v.is_nan()));
+        assert!(res.field.slice(s![1.., ..]).iter().all(|v| v.is_finite()));
         assert_eq!(res.stats.n_skipped, 25);
     }
 
@@ -958,10 +959,10 @@ mod tests {
     #[test]
     fn invalid_input_is_an_error_not_a_panic() {
         let data = make_data(10, 3, 4, 0.0, 9);
-        let wrong_rows = data.cond_val.slice(s![..5, ..]);
+        let wrong_cols = data.cond_val.slice(s![.., ..5]);
         let res = calc_field_krige_local(
             data.cond_pos.view(),
-            wrong_rows,
+            wrong_cols,
             data.target_pos.view(),
             &exponential(),
             data.cond_err.view(),
@@ -981,7 +982,7 @@ mod tests {
 
     fn scattered_cond() -> (Array2<f64>, Array2<f64>) {
         let cond_pos = array![[0.0, 4.0, 8.0, 2.0, 6.0], [0.0, 3.0, 1.0, 7.0, 5.0]];
-        let cond_val = array![[0.3], [-0.5], [1.2], [0.1], [-0.8]]; // (n, 1)
+        let cond_val = array![[0.3, -0.5, 1.2, 0.1, -0.8]]; // (1, n)
         (cond_pos, cond_val)
     }
 
@@ -1053,13 +1054,13 @@ mod tests {
         ] {
             let mut rng = Lcg(7);
             let pos = Array2::from_shape_fn((2, 30), |_| rng.uniform(0.0, 10.0));
-            let val = Array2::from_shape_fn((30, 1), |_| rng.uniform(-1.0, 1.0));
+            let val = Array2::from_shape_fn((1, 30), |_| rng.uniform(-1.0, 1.0));
             let targets = Array2::from_shape_fn((2, 25), |_| rng.uniform(0.0, 10.0));
             // the first 3 points twice, the copies with values + 1
             let dup_pos = concatenate![Axis(1), pos, pos.slice(s![.., ..3])];
-            let dup_val = concatenate![Axis(0), val, val.slice(s![..3, ..]).mapv(|v| v + 1.0)];
+            let dup_val = concatenate![Axis(1), val, val.slice(s![.., ..3]).mapv(|v| v + 1.0)];
             let mut mean_val = val.clone();
-            mean_val.slice_mut(s![..3, ..]).mapv_inplace(|v| v + 0.5);
+            mean_val.slice_mut(s![.., ..3]).mapv_inplace(|v| v + 0.5);
 
             let res = krige_one(
                 &model,
@@ -1072,9 +1073,9 @@ mod tests {
             );
             let reference = krige_one(&model, &pos, &mean_val, &targets, 0.0, false, FULL_RADIUS);
             for j in 0..25 {
-                let (f, f_ref) = (res.field[[j, 0]], reference.field[[j, 0]]);
+                let (f, f_ref) = (res.field[[0, j]], reference.field[[0, j]]);
                 assert!((f - f_ref).abs() < 1e-6, "target {j}: {f} != {f_ref}");
-                let (e, e_ref) = (error_of(&res)[[j, 0]], error_of(&reference)[[j, 0]]);
+                let (e, e_ref) = (error_of(&res)[[0, j]], error_of(&reference)[[0, j]]);
                 assert!((e - e_ref).abs() < 1e-6, "target {j}: {e} != {e_ref}");
             }
         }
@@ -1104,7 +1105,7 @@ mod tests {
         );
         let rhs = build_rhs(&dists, &model, false, true, Array1::zeros(0).view());
         let weights = solve_dense(lhs.view(), rhs.view()).unwrap();
-        let expected_field: f64 = (0..cond_no).map(|i| weights[i] * cond_val[[i, 0]]).sum();
+        let expected_field: f64 = (0..cond_no).map(|i| weights[i] * cond_val[[0, i]]).sum();
         let expected_error = rhs.dot(&weights);
 
         assert!((res.field[[0, 0]] - expected_field).abs() < 1e-8);
@@ -1121,10 +1122,10 @@ mod tests {
     fn works_with_1d_positions() {
         let model = gaussian(1.0, 3.0, 0.1);
         let cond_pos = array![[0.0, 2.0, 5.0, 8.0]]; // shape (1, 4)
-        let cond_val = array![[0.1], [0.4], [-0.2], [0.9]];
+        let cond_val = array![[0.1, 0.4, -0.2, 0.9]]; // (1, n)
         let target_pos = array![[1.0, 6.0]]; // shape (1, 2)
         let res = krige_one(&model, &cond_pos, &cond_val, &target_pos, 0.1, false, 100.0);
-        assert_eq!(res.field.dim(), (2, 1));
+        assert_eq!(res.field.dim(), (1, 2)); // (fields, targets)
         assert!(res.field.iter().all(|v| v.is_finite()));
     }
 
@@ -1136,10 +1137,10 @@ mod tests {
             [1.0, 0.0, 3.0, 2.0],
             [4.0, 1.0, 0.0, 5.0],
         ]; // shape (3, 4)
-        let cond_val = array![[0.1], [0.4], [-0.2], [0.9]];
+        let cond_val = array![[0.1, 0.4, -0.2, 0.9]]; // (1, n)
         let target_pos = array![[1.0, 6.0], [0.5, 1.0], [2.0, 3.0]]; // shape (3, 2)
         let res = krige_one(&model, &cond_pos, &cond_val, &target_pos, 0.1, false, 100.0);
-        assert_eq!(res.field.dim(), (2, 1));
+        assert_eq!(res.field.dim(), (1, 2)); // (fields, targets)
         assert!(res.field.iter().all(|v| v.is_finite()));
     }
 }

@@ -125,11 +125,11 @@ mod gstools_core {
     }
 
     /// Local kriging of one or many fields: `cond_val` has the shape
-    /// `(n_cond, n_fields)` (one column per field, NaN = missing in that
-    /// field; a single field is one column). Weights are cached per target
-    /// and neighbor mask. Returns `(field, error, stats)`, the arrays with
-    /// shape `(n_targets, n_fields)`. `error` is `None` if `return_var` is
-    /// false (then it is not allocated).
+    /// `(n_fields, n_cond)` (GSTools' `(field, point)` layout: one row per
+    /// field, NaN = missing in that field; a single field is one row).
+    /// Weights are cached per target and neighbor mask. Returns
+    /// `(field, error, stats)`, the arrays with shape `(n_fields, n_targets)`.
+    /// `error` is `None` if `return_var` is false (then it is not allocated).
     ///
     /// A target without neighbors (or fewer than `min_neighbors`) is NaN,
     /// counted in `stats["n_skipped"]`. Fields with `<= unbiased + drift
