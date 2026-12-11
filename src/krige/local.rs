@@ -6,8 +6,8 @@
 //! norm. Unlike global kriging (see [`crate::krige::global`]) every
 //! neighborhood is a different small system that needs its own solve.
 //!
-//! The conditioning values are a matrix `(T, n)` : one row per field 
-// (e.g. one time step of measurements at the
+//! The conditioning values are a matrix `(T, n)`: one row per field
+//! (e.g. one time step of measurements at the
 //! conditioning points), NaN marks a missing value in that field. A single
 //! field is the case `T = 1`. The results have the same layout `(T, m)`.
 //!
@@ -75,6 +75,7 @@
 use std::collections::HashMap;
 
 use ndarray::{Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, Zip};
+use pyo3::IntoPyObject;
 use rayon::prelude::*;
 
 use crate::covmodel::CovModel;
@@ -111,8 +112,9 @@ pub(crate) fn euclidean_dist(a: ArrayView1<'_, f64>, b: ArrayView1<'_, f64>) -> 
 }
 
 /// Counters describing the work done (how much the cache saved, how many
-/// values were left NaN or kriged without drift).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// values were left NaN or kriged without drift). Converted to a Python
+/// `dict` with the field names as keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, IntoPyObject)]
 pub struct LocalKrigeStats {
     /// Number of kriging systems actually solved.
     pub n_solves: usize,

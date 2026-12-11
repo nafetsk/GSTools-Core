@@ -10,7 +10,6 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::covmodel::CovModel;
-use crate::covmodel_spec::CovModelSpec;
 use crate::krige::local::euclidean_dist;
 
 /// Small deterministic random number generator (no extra dependency).
@@ -32,22 +31,15 @@ impl Lcg {
     }
 }
 
+/// Gaussian model with gstools' `len_scale` (default rescale `sqrt(pi) / 2`).
 pub(crate) fn gaussian(var: f64, len_scale: f64, nugget: f64) -> CovModel {
-    CovModel::build(CovModelSpec::Gaussian {
-        var,
-        len_scale,
-        nugget,
-    })
-    .unwrap()
+    let rescale = std::f64::consts::PI.sqrt() / 2.0;
+    CovModel::gaussian(var, len_scale / rescale, nugget).unwrap()
 }
 
+/// Exponential model with gstools' `len_scale` (default rescale 1).
 pub(crate) fn exponential(var: f64, len_scale: f64, nugget: f64) -> CovModel {
-    CovModel::build(CovModelSpec::Exponential {
-        var,
-        len_scale,
-        nugget,
-    })
-    .unwrap()
+    CovModel::exponential(var, len_scale, nugget).unwrap()
 }
 
 /// Assemble the local kriging matrix (LHS) for one target point's

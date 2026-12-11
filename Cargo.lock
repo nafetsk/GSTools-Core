@@ -664,8 +664,6 @@ dependencies = [
  "pyo3",
  "rayon",
  "scirs2-special",
- "serde",
- "serde_json",
 ]
 
 [[package]]

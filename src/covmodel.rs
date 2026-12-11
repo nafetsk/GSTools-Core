@@ -1,17 +1,20 @@
 //! Runtime covariance models.
 //!
-//! A [`CovModel`] is *built* from a [`CovModelSpec`] via [`CovModel::build`],
-//! which validates the raw parameters and precomputes what would otherwise
-//! be recomputed on every one of the O(n²) pairwise evaluations needed to
-//! fill a kriging LHS/RHS: the rescaled length scale, and for Matérn
-//! `sqrt(nu)`.
+//! A [`CovModel`] is created with one constructor per model
+//! ([`CovModel::gaussian`], [`CovModel::exponential`], [`CovModel::matern`],
+//! [`CovModel::spherical`]), which validates the parameters and precomputes
+//! what would otherwise be recomputed on every one of the O(n²) pairwise
+//! evaluations needed to fill a kriging LHS/RHS: for Matérn `sqrt(nu)` and
+//! the constant log-prefactor.
 //!
 //! Formulas follow gstools' own `CovModel.cor` convention exactly (see
 //! `gstools/covmodel/models.py`): `correlation(r) = cor(r / len_rescaled)`,
-//! `covariance(r) = var * correlation(r)`, with `len_rescaled = len_scale /
-//! rescale` and a model-specific rescale factor.
+//! `covariance(r) = var * correlation(r)`. The length scale is passed
+//! already rescaled, `len_rescaled = len_scale / rescale` (gstools'
+//! `CovModel.len_rescaled`), so a custom rescale factor needs no extra
+//! handling here.
 
-use crate::covmodel_spec::CovModelSpec;
+use std::f64::consts::LN_2;
 use std::fmt;
 
 /// Invalid parameter of a covariance model (holds the rejected value).
@@ -19,8 +22,8 @@ use std::fmt;
 pub enum ModelError {
     /// `var` is not finite and `>= 0`
     InvalidVar(f64),
-    /// `len_scale` is not finite and `> 0`
-    InvalidLenScale(f64),
+    /// `len_rescaled` is not finite and `> 0`
+    InvalidLenRescaled(f64),
     /// `nugget` is not finite and `>= 0`
     InvalidNugget(f64),
     /// `nu` is not finite and `> 0`
@@ -31,8 +34,8 @@ impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidVar(v) => write!(f, "var must be finite and >= 0, got {v}"),
-            Self::InvalidLenScale(v) => {
-                write!(f, "len_scale must be finite and > 0, got {v}")
+            Self::InvalidLenRescaled(v) => {
+                write!(f, "len_rescaled must be finite and > 0, got {v}")
             }
             Self::InvalidNugget(v) => write!(f, "nugget must be finite and >= 0, got {v}"),
             Self::InvalidNu(v) => write!(f, "nu must be finite and > 0, got {v}"),
@@ -42,98 +45,45 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-/// Error building a [`CovModel`] from a JSON-encoded [`CovModelSpec`] via
-/// [`CovModel::from_json`]: either the JSON itself is malformed/doesn't
-/// match the wire format, or it parses fine but [`CovModel::build`]
-/// rejects the parameters it describes.
-#[derive(Debug)]
-pub enum CovModelJsonError {
-    /// The JSON is malformed or doesn't match [`CovModelSpec`].
-    Json(serde_json::Error),
-    /// The parameters are invalid.
-    Model(ModelError),
-}
-
-impl fmt::Display for CovModelJsonError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Json(e) => write!(f, "invalid covariance model JSON: {e}"),
-            Self::Model(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for CovModelJsonError {}
-
-impl From<serde_json::Error> for CovModelJsonError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
-}
-
-impl From<ModelError> for CovModelJsonError {
-    fn from(e: ModelError) -> Self {
-        Self::Model(e)
-    }
-}
-
-/// Gaussian's standard rescale factor `s = sqrt(pi) / 2`, see
-/// `Gaussian.default_rescale` in gstools.
-fn gaussian_rescale() -> f64 {
-    std::f64::consts::PI.sqrt() / 2.0
-}
-
 /// Distances (isometrized, Euclidean) up to this value count as zero for
 /// the nugget at the origin ([`CovModel::cov_nugget`],
 /// [`CovModel::variogram`]). Same as gstools, which uses `np.isclose(r, 0)`
 /// (default `atol = 1e-8`).
 pub const ZERO_DIST_TOL: f64 = 1e-8;
 
-/// A validated covariance model, built via [`CovModel::build`] or
-/// [`CovModel::from_json`]. Distances are isotropic (positions already
-/// isometrized).
+/// A validated covariance model. Distances are isotropic (positions already
+/// isometrized). The fields are private, so a model can only be created by
+/// the constructors and the precomputed values always match the parameters.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CovModel {
-    /// Gaussian model, `cor(h) = exp(-h^2)`.
-    Gaussian {
-        /// variance (sill without nugget)
-        var: f64,
-        /// `len_scale / rescale`
-        len_rescaled: f64,
-        /// nugget
-        nugget: f64,
-    },
-    /// Exponential model, `cor(h) = exp(-h)`.
-    Exponential {
-        /// variance (sill without nugget)
-        var: f64,
-        /// `len_scale / rescale`
-        len_rescaled: f64,
-        /// nugget
-        nugget: f64,
-    },
-    /// Matérn model with smoothness `nu`.
+pub struct CovModel {
+    /// variance (sill without nugget)
+    var: f64,
+    /// `len_scale / rescale`, the length scale the model function uses
+    len_rescaled: f64,
+    /// nugget
+    nugget: f64,
+    /// the model function and its precomputed constants
+    kind: Kind,
+}
+
+/// The model function of a [`CovModel`].
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    /// `cor(h) = exp(-h^2)`
+    Gaussian,
+    /// `cor(h) = exp(-h)`
+    Exponential,
+    /// `cor(h) = 2^(1-nu)/Gamma(nu) * (sqrt(nu) h)^nu * K_nu(sqrt(nu) h)`
     Matern {
-        /// variance (sill without nugget)
-        var: f64,
-        /// `len_scale / rescale`
-        len_rescaled: f64,
-        /// nugget
-        nugget: f64,
         /// smoothness parameter
         nu: f64,
-        /// `sqrt(nu)`, precomputed
+        /// `sqrt(nu)`
         sqrt_nu: f64,
+        /// `ln(2^(1-nu) / Gamma(nu)) = (1 - nu) ln 2 - ln Gamma(nu)`
+        log_prefactor: f64,
     },
-    /// Spherical model, `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0.
-    Spherical {
-        /// variance (sill without nugget)
-        var: f64,
-        /// `len_scale / rescale`
-        len_rescaled: f64,
-        /// nugget
-        nugget: f64,
-    },
+    /// `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0
+    Spherical,
 }
 
 /// Matérn normalized correlation function, following gstools'
@@ -142,7 +92,7 @@ pub enum CovModel {
 /// evaluated via a single `exp(...)` of the log-transformed prefactor to
 /// avoid overflow in `Gamma(nu)` for large `nu`, and via the Gaussian
 /// far-field approximation for `nu > 20` where the exact term underflows.
-fn matern_cor(nu: f64, sqrt_nu: f64, h: f64) -> f64 {
+fn matern_cor(nu: f64, sqrt_nu: f64, log_prefactor: f64, h: f64) -> f64 {
     // for nu > 20 we just use the gaussian model
     if nu > 20.0 {
         return (-(h / 2.0).powi(2)).exp();
@@ -152,9 +102,7 @@ fn matern_cor(nu: f64, sqrt_nu: f64, h: f64) -> f64 {
     }
     // calculate by log-transformation to prevent numerical errors
     let x = sqrt_nu * h;
-    let res = ((1.0 - nu) * std::f64::consts::LN_2 - scirs2_special::loggamma(nu) + nu * x.ln())
-        .exp()
-        * scirs2_special::kv(nu, x);
+    let res = (log_prefactor + nu * x.ln()).exp() * scirs2_special::kv(nu, x);
     // if nu >> 1 we get errors for the farfield, there 0 is approached;
     // covariance is positive
     if res.is_finite() {
@@ -165,119 +113,70 @@ fn matern_cor(nu: f64, sqrt_nu: f64, h: f64) -> f64 {
 }
 
 impl CovModel {
-    /// Build a [`CovModel`] straight from the JSON wire format a
-    /// [`CovModelSpec`] deserializes from -- the single entry point Python
-    /// callers (via PyO3) go through, so the wire format's parsing and its
-    /// parameter validation both stay colocated with the model types
-    /// themselves rather than in the PyO3 binding layer.
-    pub fn from_json(json: &str) -> Result<Self, CovModelJsonError> {
-        let spec: CovModelSpec = serde_json::from_str(json)?;
-        Ok(Self::build(spec)?)
+    /// Gaussian model, `cor(h) = exp(-h^2)`.
+    pub fn gaussian(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+        Self::new(var, len_rescaled, nugget, Kind::Gaussian)
     }
 
-    /// Validate the parameters of `spec` and precompute the rescaled length
-    /// scale (and `sqrt(nu)` for Matérn).
-    pub fn build(spec: CovModelSpec) -> Result<Self, ModelError> {
-        match spec {
-            CovModelSpec::Gaussian {
-                var,
-                len_scale,
-                nugget,
-            } => {
-                check_common(var, len_scale, nugget)?;
-                Ok(Self::Gaussian {
-                    var,
-                    len_rescaled: len_scale / gaussian_rescale(),
-                    nugget,
-                })
-            }
-            CovModelSpec::Exponential {
-                var,
-                len_scale,
-                nugget,
-            } => {
-                check_common(var, len_scale, nugget)?;
-                Ok(Self::Exponential {
-                    var,
-                    len_rescaled: len_scale, // rescale = 1
-                    nugget,
-                })
-            }
-            CovModelSpec::Matern {
-                var,
-                len_scale,
-                nugget,
-                nu,
-            } => {
-                check_common(var, len_scale, nugget)?;
-                if !(nu.is_finite() && nu > 0.0) {
-                    return Err(ModelError::InvalidNu(nu));
-                }
-                Ok(Self::Matern {
-                    var,
-                    len_rescaled: len_scale, // rescale = 1
-                    nugget,
-                    nu,
-                    sqrt_nu: nu.sqrt(),
-                })
-            }
-            CovModelSpec::Spherical {
-                var,
-                len_scale,
-                nugget,
-            } => {
-                check_common(var, len_scale, nugget)?;
-                Ok(Self::Spherical {
-                    var,
-                    len_rescaled: len_scale, // rescale = 1
-                    nugget,
-                })
-            }
-        }
+    /// Exponential model, `cor(h) = exp(-h)`.
+    pub fn exponential(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+        Self::new(var, len_rescaled, nugget, Kind::Exponential)
     }
 
-    fn var(&self) -> f64 {
-        match self {
-            Self::Gaussian { var, .. }
-            | Self::Exponential { var, .. }
-            | Self::Matern { var, .. }
-            | Self::Spherical { var, .. } => *var,
+    /// Matérn model with smoothness `nu > 0`.
+    pub fn matern(var: f64, len_rescaled: f64, nugget: f64, nu: f64) -> Result<Self, ModelError> {
+        if !(nu.is_finite() && nu > 0.0) {
+            return Err(ModelError::InvalidNu(nu));
         }
+        let kind = Kind::Matern {
+            nu,
+            sqrt_nu: nu.sqrt(),
+            log_prefactor: (1.0 - nu) * LN_2 - scirs2_special::loggamma(nu),
+        };
+        Self::new(var, len_rescaled, nugget, kind)
     }
 
-    fn nugget(&self) -> f64 {
-        match self {
-            Self::Gaussian { nugget, .. }
-            | Self::Exponential { nugget, .. }
-            | Self::Matern { nugget, .. }
-            | Self::Spherical { nugget, .. } => *nugget,
+    /// Spherical model with compact support,
+    /// `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0.
+    pub fn spherical(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+        Self::new(var, len_rescaled, nugget, Kind::Spherical)
+    }
+
+    /// Validate the parameters shared by all models.
+    fn new(var: f64, len_rescaled: f64, nugget: f64, kind: Kind) -> Result<Self, ModelError> {
+        // written as `!(valid)` so that NaN is rejected as well (every
+        // comparison with NaN is false)
+        if !(var.is_finite() && var >= 0.0) {
+            return Err(ModelError::InvalidVar(var));
         }
+        if !(len_rescaled.is_finite() && len_rescaled > 0.0) {
+            return Err(ModelError::InvalidLenRescaled(len_rescaled));
+        }
+        if !(nugget.is_finite() && nugget >= 0.0) {
+            return Err(ModelError::InvalidNugget(nugget));
+        }
+        Ok(Self {
+            var,
+            len_rescaled,
+            nugget,
+            kind,
+        })
     }
 
     /// Normalized correlation function, `correlation(0) = 1`.
     pub fn correlation(&self, r: f64) -> f64 {
-        let r = r.abs();
-        match self {
-            Self::Gaussian { len_rescaled, .. } => {
-                let h = r / len_rescaled;
-                (-(h * h)).exp()
-            }
-            Self::Exponential { len_rescaled, .. } => {
-                let h = r / len_rescaled;
-                (-h).exp()
-            }
-            Self::Matern {
-                len_rescaled,
+        let h = r.abs() / self.len_rescaled;
+        match self.kind {
+            Kind::Gaussian => (-(h * h)).exp(),
+            Kind::Exponential => (-h).exp(),
+            Kind::Matern {
                 nu,
                 sqrt_nu,
-                ..
-            } => {
-                let h = r / len_rescaled;
-                matern_cor(*nu, *sqrt_nu, h)
-            }
-            Self::Spherical { len_rescaled, .. } => {
+                log_prefactor,
+            } => matern_cor(nu, sqrt_nu, log_prefactor, h),
+            Kind::Spherical => {
                 // compact support: the polynomial is exactly 0 at h = 1
-                let h = (r / len_rescaled).min(1.0);
+                let h = h.min(1.0);
                 1.0 - 1.5 * h + 0.5 * h * h * h
             }
         }
@@ -285,7 +184,7 @@ impl CovModel {
 
     /// `covariance(r) = var * correlation(r)`.
     pub fn covariance(&self, r: f64) -> f64 {
-        self.var() * self.correlation(r)
+        self.var * self.correlation(r)
     }
 
     /// Isotropic variogram respecting the nugget at `r = 0` (matches
@@ -296,14 +195,14 @@ impl CovModel {
         if r.abs() <= ZERO_DIST_TOL {
             0.0
         } else {
-            self.var() + self.nugget() - self.covariance(r)
+            self.sill() - self.covariance(r)
         }
     }
 
     /// Sill: `var + nugget`, i.e. `covariance(0)` including the nugget
     /// (matches gstools' `cov_nugget` at `r = 0`).
     pub fn sill(&self) -> f64 {
-        self.var() + self.nugget()
+        self.var + self.nugget
     }
 
     /// `covariance(r)`, except at `r = 0` where the nugget is added back
@@ -321,64 +220,32 @@ impl CovModel {
     }
 }
 
-/// Parameters shared by all models. Written as `!(valid)` so that NaN is
-/// rejected as well (every comparison with NaN is false).
-fn check_common(var: f64, len_scale: f64, nugget: f64) -> Result<(), ModelError> {
-    if !(var.is_finite() && var >= 0.0) {
-        return Err(ModelError::InvalidVar(var));
-    }
-    if !(len_scale.is_finite() && len_scale > 0.0) {
-        return Err(ModelError::InvalidLenScale(len_scale));
-    }
-    if !(nugget.is_finite() && nugget >= 0.0) {
-        return Err(ModelError::InvalidNugget(nugget));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn build(spec: CovModelSpec) -> CovModel {
-        CovModel::build(spec).expect("valid spec")
+    fn build(model: Result<CovModel, ModelError>) -> CovModel {
+        model.expect("valid parameters")
     }
 
     #[test]
     fn correlation_is_one_at_origin() {
         for spec in [
-            CovModelSpec::Gaussian {
-                var: 2.0,
-                len_scale: 3.0,
-                nugget: 0.1,
-            },
-            CovModelSpec::Exponential {
-                var: 2.0,
-                len_scale: 3.0,
-                nugget: 0.1,
-            },
-            CovModelSpec::Matern {
-                var: 2.0,
-                len_scale: 3.0,
-                nugget: 0.1,
-                nu: 2.5,
-            },
-            CovModelSpec::Spherical {
-                var: 2.0,
-                len_scale: 3.0,
-                nugget: 0.1,
-            },
+            CovModel::gaussian(2.0, 3.0, 0.1),
+            CovModel::exponential(2.0, 3.0, 0.1),
+            CovModel::matern(2.0, 3.0, 0.1, 2.5),
+            CovModel::spherical(2.0, 3.0, 0.1),
         ] {
             let model = build(spec);
             assert!((model.correlation(0.0) - 1.0).abs() < 1e-12);
-            assert!((model.covariance(0.0) - model.var()).abs() < 1e-12);
+            assert!((model.covariance(0.0) - model.var).abs() < 1e-12);
         }
     }
 
     #[test]
     fn matern_half_integer_matches_hand_derived_closed_forms() {
-        // cor(h) = P_n(x) * exp(-x), x = sqrt(nu) * h, len_scale = 1 so
-        // len_rescaled = h directly.
+        // cor(h) = P_n(x) * exp(-x), x = sqrt(nu) * h, len_rescaled = 1 so
+        // r = h directly.
         type ClosedForm = fn(f64) -> f64;
         let cases: [(f64, ClosedForm); 3] = [
             (0.5, |x| (-x).exp()),
@@ -386,12 +253,7 @@ mod tests {
             (2.5, |x| (1.0 + x + x * x / 3.0) * (-x).exp()),
         ];
         for (nu, closed_form) in cases {
-            let model = build(CovModelSpec::Matern {
-                var: 1.0,
-                len_scale: 1.0,
-                nugget: 0.0,
-                nu,
-            });
+            let model = build(CovModel::matern(1.0, 1.0, 0.0, nu));
             for h in [0.1, 0.5, 1.0, 2.0, 5.0] {
                 let x = nu.sqrt() * h;
                 let expected = closed_form(x);
@@ -453,12 +315,7 @@ mod tests {
             ),
         ];
         for (nu, points) in cases {
-            let model = build(CovModelSpec::Matern {
-                var: 1.0,
-                len_scale: 1.0,
-                nugget: 0.0,
-                nu,
-            });
+            let model = build(CovModel::matern(1.0, 1.0, 0.0, nu));
             for (h, expected) in points {
                 let got = model.correlation(h);
                 assert!(
@@ -470,13 +327,9 @@ mod tests {
     }
     #[test]
     fn spherical_matches_reference() {
-        // cor(h) = 1 - 1.5 h + 0.5 h^3 for h < 1, else 0; rescale = 1, so
-        // with len_scale = 2 the support ends at r = 2.
-        let model = build(CovModelSpec::Spherical {
-            var: 1.0,
-            len_scale: 2.0,
-            nugget: 0.0,
-        });
+        // cor(h) = 1 - 1.5 h + 0.5 h^3 for h < 1, else 0; with
+        // len_rescaled = 2 the support ends at r = 2.
+        let model = build(CovModel::spherical(1.0, 2.0, 0.0));
         let cases = [
             (0.5, 0.6328125),
             (1.0, 0.3125),
@@ -497,11 +350,7 @@ mod tests {
 
     #[test]
     fn spherical_covariance_and_variogram_reach_sill_at_range() {
-        let model = build(CovModelSpec::Spherical {
-            var: 2.0,
-            len_scale: 3.0,
-            nugget: 0.5,
-        });
+        let model = build(CovModel::spherical(2.0, 3.0, 0.5));
         assert!((model.covariance(1.5) - 2.0 * 0.3125).abs() < 1e-12);
         assert_eq!(model.covariance(3.0), 0.0);
         assert_eq!(model.covariance(10.0), 0.0);
@@ -511,73 +360,67 @@ mod tests {
     }
 
     #[test]
-    fn spherical_builds_from_json() {
-        let model = CovModel::from_json(
-            r#"{"type": "spherical", "var": 1.5, "len_scale": 4.0, "nugget": 0.2}"#,
-        )
-        .expect("valid spherical JSON");
-        assert_eq!(
-            model,
-            CovModel::Spherical {
-                var: 1.5,
-                len_rescaled: 4.0,
-                nugget: 0.2,
-            }
-        );
+    fn constructors_precompute_the_model_constants() {
+        // the length scale is taken as given (rescaled on the Python side)
+        for model in [
+            CovModel::gaussian(1.5, 4.0, 0.2),
+            CovModel::exponential(1.5, 4.0, 0.2),
+            CovModel::spherical(1.5, 4.0, 0.2),
+            CovModel::matern(1.5, 4.0, 0.2, 1.3),
+        ] {
+            let model = build(model);
+            assert_eq!(
+                (model.var, model.len_rescaled, model.nugget),
+                (1.5, 4.0, 0.2)
+            );
+        }
+        // Matérn: ln(2^(1-nu) / Gamma(nu)), Gamma(2.5) = 3 sqrt(pi) / 4
+        let model = build(CovModel::matern(1.0, 1.0, 0.0, 2.5));
+        let Kind::Matern {
+            sqrt_nu,
+            log_prefactor,
+            ..
+        } = model.kind
+        else {
+            panic!("not a Matérn model");
+        };
+        assert_eq!(sqrt_nu, 2.5f64.sqrt());
+        let expected = (2f64.powf(-1.5) / (3.0 * std::f64::consts::PI.sqrt() / 4.0)).ln();
+        assert!((log_prefactor - expected).abs() < 1e-14);
     }
 
     #[test]
-    fn spherical_rejects_invalid_len_scale() {
-        let err = CovModel::build(CovModelSpec::Spherical {
-            var: 1.0,
-            len_scale: 0.0,
-            nugget: 0.0,
-        })
-        .unwrap_err();
-        assert_eq!(err, ModelError::InvalidLenScale(0.0));
+    fn spherical_rejects_invalid_len_rescaled() {
+        let err = CovModel::spherical(1.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, ModelError::InvalidLenRescaled(0.0));
     }
 
     #[test]
     fn rejects_non_positive_nu() {
         for nu in [0.0, -1.5] {
-            let err = CovModel::build(CovModelSpec::Matern {
-                var: 1.0,
-                len_scale: 1.0,
-                nugget: 0.0,
-                nu,
-            })
-            .unwrap_err();
+            let err = CovModel::matern(1.0, 1.0, 0.0, nu).unwrap_err();
             assert_eq!(err, ModelError::InvalidNu(nu));
         }
     }
 
     #[test]
     fn rejects_nan_and_infinite_parameters() {
-        let spec = |var, len_scale, nugget| CovModelSpec::Exponential {
-            var,
-            len_scale,
-            nugget,
-        };
+        let exponential = CovModel::exponential;
         for bad in [f64::NAN, f64::INFINITY] {
             assert!(matches!(
-                CovModel::build(spec(bad, 1.0, 0.0)),
+                exponential(bad, 1.0, 0.0),
                 Err(ModelError::InvalidVar(_))
             ));
             assert!(matches!(
-                CovModel::build(spec(1.0, bad, 0.0)),
-                Err(ModelError::InvalidLenScale(_))
+                exponential(1.0, bad, 0.0),
+                Err(ModelError::InvalidLenRescaled(_))
             ));
             assert!(matches!(
-                CovModel::build(spec(1.0, 1.0, bad)),
+                exponential(1.0, 1.0, bad),
                 Err(ModelError::InvalidNugget(_))
             ));
             assert!(matches!(
-                CovModel::build(CovModelSpec::Matern {
-                    var: 1.0,
-                    len_scale: 1.0,
-                    nugget: 0.0,
-                    nu: bad,
-                }),
+                CovModel::matern(1.0, 1.0, 0.0, bad),
                 Err(ModelError::InvalidNu(_))
             ));
         }
@@ -586,11 +429,7 @@ mod tests {
     #[test]
     fn nugget_at_origin_uses_the_gstools_tolerance() {
         // gstools treats |r| <= 1e-8 as the origin (np.isclose(r, 0))
-        let model = build(CovModelSpec::Exponential {
-            var: 1.0,
-            len_scale: 2.0,
-            nugget: 0.3,
-        });
+        let model = build(CovModel::exponential(1.0, 2.0, 0.3));
         for r in [0.0, 1e-12, -1e-12, ZERO_DIST_TOL] {
             assert_eq!(model.cov_nugget(r), model.sill());
             assert_eq!(model.variogram(r), 0.0);
@@ -602,11 +441,7 @@ mod tests {
 
     #[test]
     fn correlation_decays_with_distance() {
-        let model = build(CovModelSpec::Gaussian {
-            var: 1.0,
-            len_scale: 5.0,
-            nugget: 0.0,
-        });
+        let model = build(CovModel::gaussian(1.0, 5.0, 0.0));
         assert!(model.correlation(1.0) > model.correlation(5.0));
         assert!(model.correlation(5.0) > model.correlation(20.0));
         assert!(model.correlation(100.0) < 1e-6);
@@ -614,11 +449,7 @@ mod tests {
 
     #[test]
     fn variogram_is_zero_at_origin_even_with_nugget() {
-        let model = build(CovModelSpec::Exponential {
-            var: 1.0,
-            len_scale: 2.0,
-            nugget: 0.3,
-        });
+        let model = build(CovModel::exponential(1.0, 2.0, 0.3));
         assert_eq!(model.variogram(0.0), 0.0);
         assert!((model.sill() - 1.3).abs() < 1e-12);
     }

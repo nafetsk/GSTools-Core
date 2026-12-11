@@ -15,7 +15,6 @@
 use pyo3::prelude::pymodule;
 
 pub mod covmodel;
-pub mod covmodel_spec;
 pub mod field;
 pub mod krige;
 mod short_vec;
@@ -23,9 +22,9 @@ pub mod variogram;
 
 #[pymodule]
 mod gstools_core {
-    use crate::covmodel::CovModel;
+    use crate::covmodel::{CovModel, ModelError};
     use crate::field::{summator, summator_fourier, summator_incompr};
-    use crate::krige::calc_field_krige_local;
+    use crate::krige::{calc_field_krige_local, LocalKrigeStats};
     use crate::krige::{calculator_field_krige, calculator_field_krige_and_variance};
     use crate::variogram::{
         variogram_directional, variogram_ma_structured, variogram_structured,
@@ -34,12 +33,64 @@ mod gstools_core {
     use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::PyDict;
 
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
+    }
+
+    /// Covariance model for local kriging (`calc_field_krige_local`).
+    ///
+    /// Created with one constructor per model, e.g.
+    /// `CovModel.matern(var=1.0, len_rescaled=10.0, nugget=0.0, nu=1.5)`.
+    /// `len_rescaled` is the length scale divided by the rescale factor
+    /// (gstools' `CovModel.len_rescaled`). Invalid parameters raise a
+    /// `ValueError`.
+    #[pyclass(name = "CovModel", frozen)]
+    struct PyCovModel(CovModel);
+
+    fn model_error(e: ModelError) -> PyErr {
+        PyValueError::new_err(e.to_string())
+    }
+
+    #[pymethods]
+    impl PyCovModel {
+        /// Gaussian model, `cor(h) = exp(-h^2)`.
+        #[staticmethod]
+        #[pyo3(signature = (var, len_rescaled, nugget))]
+        fn gaussian(var: f64, len_rescaled: f64, nugget: f64) -> PyResult<Self> {
+            CovModel::gaussian(var, len_rescaled, nugget)
+                .map(Self)
+                .map_err(model_error)
+        }
+
+        /// Exponential model, `cor(h) = exp(-h)`.
+        #[staticmethod]
+        #[pyo3(signature = (var, len_rescaled, nugget))]
+        fn exponential(var: f64, len_rescaled: f64, nugget: f64) -> PyResult<Self> {
+            CovModel::exponential(var, len_rescaled, nugget)
+                .map(Self)
+                .map_err(model_error)
+        }
+
+        /// Matérn model with smoothness `nu > 0`.
+        #[staticmethod]
+        #[pyo3(signature = (var, len_rescaled, nugget, nu))]
+        fn matern(var: f64, len_rescaled: f64, nugget: f64, nu: f64) -> PyResult<Self> {
+            CovModel::matern(var, len_rescaled, nugget, nu)
+                .map(Self)
+                .map_err(model_error)
+        }
+
+        /// Spherical model, `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0.
+        #[staticmethod]
+        #[pyo3(signature = (var, len_rescaled, nugget))]
+        fn spherical(var: f64, len_rescaled: f64, nugget: f64) -> PyResult<Self> {
+            CovModel::spherical(var, len_rescaled, nugget)
+                .map(Self)
+                .map_err(model_error)
+        }
     }
 
     #[pyfunction(name = "summate")]
@@ -137,7 +188,7 @@ mod gstools_core {
     /// counted in `stats["n_without_drift"]`.
     #[pyfunction(name = "calc_field_krige_local")]
     #[pyo3(signature = (
-        cond_pos, cond_val, target_pos, cov_model_json, cond_err, drift_cond,
+        cond_pos, cond_val, target_pos, model, cond_err, drift_cond,
         drift_target, unbiased, exact, local_radius, min_neighbors=1,
         return_var=true, num_threads=None
     ))]
@@ -147,7 +198,7 @@ mod gstools_core {
         cond_pos: PyReadonlyArray2<f64>,
         cond_val: PyReadonlyArray2<f64>,
         target_pos: PyReadonlyArray2<f64>,
-        cov_model_json: &str,
+        model: &Bound<'py, PyCovModel>,
         cond_err: PyReadonlyArray1<f64>,
         drift_cond: PyReadonlyArray2<f64>,
         drift_target: PyReadonlyArray2<f64>,
@@ -160,15 +211,13 @@ mod gstools_core {
     ) -> PyResult<(
         Bound<'py, PyArray2<f64>>,
         Option<Bound<'py, PyArray2<f64>>>,
-        Bound<'py, PyDict>,
+        LocalKrigeStats,
     )> {
-        let model = CovModel::from_json(cov_model_json)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let res = calc_field_krige_local(
             cond_pos.as_array(),
             cond_val.as_array(),
             target_pos.as_array(),
-            &model,
+            &model.get().0,
             cond_err.as_array(),
             drift_cond.as_array(),
             drift_target.as_array(),
@@ -180,17 +229,10 @@ mod gstools_core {
             num_threads,
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let stats = PyDict::new(py);
-        stats.set_item("n_solves", res.stats.n_solves)?;
-        stats.set_item("n_hits_last", res.stats.n_hits_last)?;
-        stats.set_item("n_hits_hash", res.stats.n_hits_hash)?;
-        stats.set_item("n_skipped", res.stats.n_skipped)?;
-        stats.set_item("n_without_drift", res.stats.n_without_drift)?;
-        stats.set_item("max_masks_per_target", res.stats.max_masks_per_target)?;
         Ok((
             res.field.into_pyarray(py),
             res.error.map(|error| error.into_pyarray(py)),
-            stats,
+            res.stats,
         ))
     }
 
