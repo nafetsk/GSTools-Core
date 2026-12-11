@@ -229,7 +229,7 @@ pub fn calc_field_krige_local(
     let field_cnt = cond_val.ncols();
 
     // neighborhoods are searched among *all* conditioning points
-    let neighbors = Neighbors::new(cond_pos, local_radius);
+    let neighbors = Neighbors::new(cond_pos, local_radius)?;
     // bundle all read-only data for the target tasks
     let ctx = Context {
         cond_pos,
