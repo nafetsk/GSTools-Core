@@ -174,10 +174,14 @@ pub(crate) struct LocalKrigeResult {
 ///   missing value for that field only
 /// * `target_pos` - isometrized target positions, shape `(dim, m)`
 /// * `model` - covariance model
-/// * `cond_err` - measurement error per conditioning point, shape `(n,)`
+/// * `cond_err` - measurement error per conditioning point, shape `(n,)`,
+///   must be finite
 /// * `drift_cond` - drift terms at the conditioning points, shape `(p, n)`
-///   (`p` may be 0)
-/// * `drift_target` - drift terms at the target points, shape `(p, m)`
+///   (`p` may be 0), must be finite
+/// * `drift_target` - drift terms at the target points, shape `(p, m)`.
+///   A non-finite value only affects its own target point, which becomes
+///   NaN in all fields kriged with drift (as in global kriging of gstools),
+///   e.g. for a drift grid with gaps
 /// * `unbiased` - whether to add the unbiasedness constraint
 /// * `exact` - whether to use `model.cov_nugget` on the RHS, so a target
 ///   point that coincides with a neighbor reproduces its value exactly
@@ -593,6 +597,14 @@ fn check_input(
     {
         return err("cond_pos and target_pos must be finite".into());
     }
+    // a non-finite value here would enter the LHS of every target point
+    // that has this conditioning point as a neighbor
+    if !cond_err.iter().all(|v| v.is_finite()) {
+        return err("cond_err must be finite".into());
+    }
+    if !drift_cond.iter().all(|v| v.is_finite()) {
+        return err("drift_cond must be finite".into());
+    }
     Ok(())
 }
 
@@ -676,6 +688,17 @@ mod tests {
             min_neighbors: usize,
             num_threads: Option<usize>,
         ) -> LocalKrigeResult {
+            self.try_run(unbiased, radius, min_neighbors, num_threads)
+                .unwrap()
+        }
+
+        fn try_run(
+            &self,
+            unbiased: bool,
+            radius: f64,
+            min_neighbors: usize,
+            num_threads: Option<usize>,
+        ) -> Result<LocalKrigeResult, KrigeError> {
             calc_field_krige_local(
                 self.cond_pos.view(),
                 self.cond_val.view(),
@@ -691,7 +714,6 @@ mod tests {
                 true,
                 num_threads,
             )
-            .unwrap()
         }
 
         /// Conditioning points with a value in field `t` within `radius` of
@@ -978,6 +1000,45 @@ mod tests {
             None,
         );
         assert!(matches!(res, Err(KrigeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn non_finite_cond_err_or_drift_cond_is_an_error() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut data = make_data(10, 3, 2, 0.0, 9);
+            data.cond_err[4] = bad;
+            let res = data.try_run(true, RADIUS, 1, None);
+            assert!(
+                matches!(&res, Err(KrigeError::InvalidInput(msg)) if msg.contains("cond_err")),
+                "{bad}: {res:?}"
+            );
+            let mut data = make_data(10, 3, 2, 0.0, 9);
+            data.drift_cond[[0, 4]] = bad;
+            let res = data.try_run(true, RADIUS, 1, None);
+            assert!(
+                matches!(&res, Err(KrigeError::InvalidInput(msg)) if msg.contains("drift_cond")),
+                "{bad}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_drift_target_gives_nan_at_that_target_only() {
+        let data = make_data(20, 5, 2, 0.0, 9);
+        let reference = data.run(true, FULL_RADIUS, 1, None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut data = make_data(20, 5, 2, 0.0, 9);
+            data.drift_target[[0, 2]] = bad;
+            let res = data.run(true, FULL_RADIUS, 1, None);
+            for j in 0..5 {
+                let (got, want) = (res.field.column(j), reference.field.column(j));
+                if j == 2 {
+                    assert!(got.iter().all(|v| v.is_nan()), "{bad}: {got}");
+                } else {
+                    assert_eq!(got, want, "{bad}: target {j}");
+                }
+            }
+        }
     }
 
     // --- one field, small hand-made data -----------------------------------
