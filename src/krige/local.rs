@@ -95,7 +95,7 @@ use crate::krige::KrigeError;
 /// The unbiasedness condition is never dropped. Constraints are always
 /// ordered unbiasedness first, then drift, so the reduced system is the
 /// full one without its last `drift_no` rows/columns.
-pub fn drift_terms_used(n_neighbors: usize, unbiased: bool, drift_no: usize) -> usize {
+pub(crate) fn drift_terms_used(n_neighbors: usize, unbiased: bool, drift_no: usize) -> usize {
     if n_neighbors <= unbiased as usize + drift_no {
         0
     } else {
@@ -115,23 +115,23 @@ pub(crate) fn euclidean_dist(a: ArrayView1<'_, f64>, b: ArrayView1<'_, f64>) -> 
 /// values were left NaN or kriged without drift). Converted to a Python
 /// `dict` with the field names as keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, IntoPyObject)]
-pub struct LocalKrigeStats {
+pub(crate) struct LocalKrigeStats {
     /// Number of kriging systems actually solved.
-    pub n_solves: usize,
+    pub(crate) n_solves: usize,
     /// Fields that reused the previous field's weights (same neighbor mask).
-    pub n_hits_last: usize,
+    pub(crate) n_hits_last: usize,
     /// Fields that reused weights of an earlier mask from the per-target
     /// hash map.
-    pub n_hits_hash: usize,
+    pub(crate) n_hits_hash: usize,
     /// (target, field) pairs left as NaN (fewer than `min_neighbors`,
     /// including targets without neighbors).
-    pub n_skipped: usize,
+    pub(crate) n_skipped: usize,
     /// (target, field) pairs kriged **without drift** because there were
     /// not more neighbors with data than constraints (see
     /// [`drift_terms_used`]). Always 0 without drift terms.
-    pub n_without_drift: usize,
+    pub(crate) n_without_drift: usize,
     /// Largest number of distinct masks cached for one target.
-    pub max_masks_per_target: usize,
+    pub(crate) max_masks_per_target: usize,
 }
 
 impl LocalKrigeStats {
@@ -150,17 +150,17 @@ impl LocalKrigeStats {
 /// Output of [`calc_field_krige_local`]. All arrays have the shape
 /// `(T, m)`: one row per field, one column per target point
 #[derive(Debug, Clone)]
-pub struct LocalKrigeResult {
+pub(crate) struct LocalKrigeResult {
     /// Raw kriging estimate, NaN where fewer than `min_neighbors` were
     /// available (always NaN without neighbors). Kriged without drift where
     /// `n <= unbiased + drift terms` neighbors were available (see
     /// [`drift_terms_used`]).
-    pub field: Array2<f64>,
+    pub(crate) field: Array2<f64>,
     /// Raw `rhs . weights` (not yet `sill - error`), NaN like `field`.
     /// `None` if the variance was not requested (`return_var = false`).
-    pub error: Option<Array2<f64>>,
+    pub(crate) error: Option<Array2<f64>>,
     /// Statistics.
-    pub stats: LocalKrigeStats,
+    pub(crate) stats: LocalKrigeStats,
 }
 
 /// Evaluate local kriging at every target point for one or many fields
@@ -203,7 +203,7 @@ pub struct LocalKrigeResult {
 /// A [`LocalKrigeResult`]; errors only for invalid input or a system that
 /// even the least-squares fallback cannot solve.
 #[allow(clippy::too_many_arguments)]
-pub fn calc_field_krige_local(
+pub(crate) fn calc_field_krige_local(
     cond_pos: ArrayView2<'_, f64>,
     cond_val: ArrayView2<'_, f64>,
     target_pos: ArrayView2<'_, f64>,

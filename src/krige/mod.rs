@@ -18,25 +18,27 @@
 //! Dependencies only point downwards: local kriging uses `neighbors` and
 //! `solve`; `solve` knows nothing about kriging.
 //!
-//! The public API is re-exported here, so callers use
+//! Only the global kriging functions are public (as before local kriging
+//! was added). Everything for local kriging is `pub(crate)`: it is only
+//! used by the Python binding in `lib.rs`, so it is not part of the Rust
+//! API of this crate. It is re-exported here, so the binding uses
 //! `crate::krige::calc_field_krige_local` etc.
 
 use std::fmt;
 
-pub mod global;
-pub mod local;
+mod global;
+pub(crate) mod local;
 mod neighbors;
-pub mod solve;
+pub(crate) mod solve;
 #[cfg(test)]
 mod test_util;
 
 pub use global::{calculator_field_krige, calculator_field_krige_and_variance};
-pub use local::{calc_field_krige_local, drift_terms_used, LocalKrigeResult, LocalKrigeStats};
-pub use solve::{solve_dense, SingularSystem};
+pub(crate) use local::{calc_field_krige_local, LocalKrigeStats};
 
 /// Errors of local kriging.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KrigeError {
+pub(crate) enum KrigeError {
     /// Inconsistent array shapes or non-finite positions / radius.
     InvalidInput(String),
     /// A local system could not be solved, not even by the least-squares

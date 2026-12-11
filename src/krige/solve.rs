@@ -234,7 +234,7 @@ fn solve_cholesky_schur(
 /// * `con(i, q)` - entry of `F`
 /// * `rhs` - `[r; f]`, length `k + p`
 /// * `x` - output `[w; mu]`, resized to `k + p`
-pub fn solve_saddle_point(
+pub(crate) fn solve_saddle_point(
     k: usize,
     p: usize,
     cov: impl Fn(usize, usize) -> f64,
@@ -316,7 +316,7 @@ const LSTSQ_EPS: f64 = 1e-12;
 ///
 /// `Err(SingularSystem)` only if the SVD itself fails (does not converge),
 /// in practice essentially never.
-pub fn solve_dense(
+pub(crate) fn solve_dense(
     a: ArrayView2<'_, f64>,
     b: ArrayView1<'_, f64>,
 ) -> Result<Array1<f64>, SingularSystem> {
@@ -361,7 +361,7 @@ pub fn solve_dense(
 /// A linear system could not be solved, not even by the least-squares
 /// fallback of [`solve_dense`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SingularSystem;
+pub(crate) struct SingularSystem;
 
 #[cfg(test)]
 mod tests {

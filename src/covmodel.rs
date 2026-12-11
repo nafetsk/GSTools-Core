@@ -18,8 +18,10 @@ use std::f64::consts::LN_2;
 use std::fmt;
 
 /// Invalid parameter of a covariance model (holds the rejected value).
+// `ModelError::InvalidNu` reads better than `ModelError::Nu`
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq)]
-pub enum ModelError {
+pub(crate) enum ModelError {
     /// `var` is not finite and `>= 0`
     InvalidVar(f64),
     /// `len_rescaled` is not finite and `> 0`
@@ -46,16 +48,15 @@ impl fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 /// Distances (isometrized, Euclidean) up to this value count as zero for
-/// the nugget at the origin ([`CovModel::cov_nugget`],
-/// [`CovModel::variogram`]). Same as gstools, which uses `np.isclose(r, 0)`
-/// (default `atol = 1e-8`).
-pub const ZERO_DIST_TOL: f64 = 1e-8;
+/// the nugget at the origin ([`CovModel::cov_nugget`]). Same as gstools,
+/// which uses `np.isclose(r, 0)` (default `atol = 1e-8`).
+pub(crate) const ZERO_DIST_TOL: f64 = 1e-8;
 
 /// A validated covariance model. Distances are isotropic (positions already
 /// isometrized). The fields are private, so a model can only be created by
 /// the constructors and the precomputed values always match the parameters.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CovModel {
+pub(crate) struct CovModel {
     /// variance (sill without nugget)
     var: f64,
     /// `len_scale / rescale`, the length scale the model function uses
@@ -114,17 +115,26 @@ fn matern_cor(nu: f64, sqrt_nu: f64, log_prefactor: f64, h: f64) -> f64 {
 
 impl CovModel {
     /// Gaussian model, `cor(h) = exp(-h^2)`.
-    pub fn gaussian(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+    pub(crate) fn gaussian(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
         Self::new(var, len_rescaled, nugget, Kind::Gaussian)
     }
 
     /// Exponential model, `cor(h) = exp(-h)`.
-    pub fn exponential(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+    pub(crate) fn exponential(
+        var: f64,
+        len_rescaled: f64,
+        nugget: f64,
+    ) -> Result<Self, ModelError> {
         Self::new(var, len_rescaled, nugget, Kind::Exponential)
     }
 
     /// Matérn model with smoothness `nu > 0`.
-    pub fn matern(var: f64, len_rescaled: f64, nugget: f64, nu: f64) -> Result<Self, ModelError> {
+    pub(crate) fn matern(
+        var: f64,
+        len_rescaled: f64,
+        nugget: f64,
+        nu: f64,
+    ) -> Result<Self, ModelError> {
         if !(nu.is_finite() && nu > 0.0) {
             return Err(ModelError::InvalidNu(nu));
         }
@@ -138,7 +148,7 @@ impl CovModel {
 
     /// Spherical model with compact support,
     /// `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0.
-    pub fn spherical(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
+    pub(crate) fn spherical(var: f64, len_rescaled: f64, nugget: f64) -> Result<Self, ModelError> {
         Self::new(var, len_rescaled, nugget, Kind::Spherical)
     }
 
@@ -164,7 +174,7 @@ impl CovModel {
     }
 
     /// Normalized correlation function, `correlation(0) = 1`.
-    pub fn correlation(&self, r: f64) -> f64 {
+    pub(crate) fn correlation(&self, r: f64) -> f64 {
         let h = r.abs() / self.len_rescaled;
         match self.kind {
             Kind::Gaussian => (-(h * h)).exp(),
@@ -183,25 +193,13 @@ impl CovModel {
     }
 
     /// `covariance(r) = var * correlation(r)`.
-    pub fn covariance(&self, r: f64) -> f64 {
+    pub(crate) fn covariance(&self, r: f64) -> f64 {
         self.var * self.correlation(r)
-    }
-
-    /// Isotropic variogram respecting the nugget at `r = 0` (matches
-    /// gstools' `vario_nugget`: exactly 0 at the origin, `var + nugget -
-    /// covariance(r)` elsewhere). `|r| <= ZERO_DIST_TOL` counts as the
-    /// origin, as in gstools.
-    pub fn variogram(&self, r: f64) -> f64 {
-        if r.abs() <= ZERO_DIST_TOL {
-            0.0
-        } else {
-            self.sill() - self.covariance(r)
-        }
     }
 
     /// Sill: `var + nugget`, i.e. `covariance(0)` including the nugget
     /// (matches gstools' `cov_nugget` at `r = 0`).
-    pub fn sill(&self) -> f64 {
+    pub(crate) fn sill(&self) -> f64 {
         self.var + self.nugget
     }
 
@@ -211,7 +209,7 @@ impl CovModel {
     /// variant, where a target point coinciding with a conditioning point
     /// must reproduce that point's value exactly. `|r| <= ZERO_DIST_TOL`
     /// counts as the origin, as in gstools.
-    pub fn cov_nugget(&self, r: f64) -> f64 {
+    pub(crate) fn cov_nugget(&self, r: f64) -> f64 {
         if r.abs() <= ZERO_DIST_TOL {
             self.sill()
         } else {
@@ -349,13 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn spherical_covariance_and_variogram_reach_sill_at_range() {
+    fn spherical_covariance_reaches_zero_at_range() {
         let model = build(CovModel::spherical(2.0, 3.0, 0.5));
         assert!((model.covariance(1.5) - 2.0 * 0.3125).abs() < 1e-12);
         assert_eq!(model.covariance(3.0), 0.0);
         assert_eq!(model.covariance(10.0), 0.0);
-        assert_eq!(model.variogram(0.0), 0.0);
-        assert!((model.variogram(10.0) - model.sill()).abs() < 1e-12);
         assert!((model.cov_nugget(0.0) - 2.5).abs() < 1e-12);
     }
 
@@ -432,11 +428,10 @@ mod tests {
         let model = build(CovModel::exponential(1.0, 2.0, 0.3));
         for r in [0.0, 1e-12, -1e-12, ZERO_DIST_TOL] {
             assert_eq!(model.cov_nugget(r), model.sill());
-            assert_eq!(model.variogram(r), 0.0);
         }
         let r = 2.0 * ZERO_DIST_TOL;
         assert_eq!(model.cov_nugget(r), model.covariance(r));
-        assert!(model.variogram(r) > 0.3);
+        assert!(model.cov_nugget(r) < 1.0);
     }
 
     #[test]
@@ -448,9 +443,8 @@ mod tests {
     }
 
     #[test]
-    fn variogram_is_zero_at_origin_even_with_nugget() {
+    fn sill_is_var_plus_nugget() {
         let model = build(CovModel::exponential(1.0, 2.0, 0.3));
-        assert_eq!(model.variogram(0.0), 0.0);
         assert!((model.sill() - 1.3).abs() < 1e-12);
     }
 }

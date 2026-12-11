@@ -14,7 +14,7 @@
 
 use pyo3::prelude::pymodule;
 
-pub mod covmodel;
+pub(crate) mod covmodel;
 pub mod field;
 pub mod krige;
 mod short_vec;
