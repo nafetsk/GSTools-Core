@@ -6,6 +6,8 @@
 //! This crate includes
 //! - [randomization methods](field) for the random field generation
 //! - the [matrix operations](krige) of the kriging methods
+//! - local (moving-neighborhood) kriging of one or many fields at once, with
+//!  the Gaussian, Exponential, Matérn and Spherical covariance models
 //! - the [variogram estimation](variogram)
 //!
 //! [GSTools]: https://github.com/GeoStat-Framework/GSTools
